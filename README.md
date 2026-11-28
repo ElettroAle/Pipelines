@@ -346,6 +346,7 @@ template d'ingresso: lo step `document-directories.yaml` le mette in `DOCS_DIREC
 | Ambiente e viste della rete, relazioni di rete e riassunte | `<ambiente> rete`, tag `Rete` e `Riassunto` | `<ambiente> network`, tag `Network` and `Summary` |
 | Colonne della tabella dei gruppi di risorse | `Gruppo di risorse`, `Contenuto`, `Modulo` | `Resource group`, `Content`, `Module` |
 | Frasi della descrizione dei nodi di deployment, per livello | `NodeDescriptions` in `IT.psd1` | `NodeDescriptions` in `EN.psd1` |
+| Frase di ripiego di un nodo che nessuna frase del suo livello descrive | `Dichiarato nel modulo <modulo>.` | `Declared in the module <module>.` |
 | Chiave di lettura di un gruppo con viste di deployment, per tipo di vista | `ViewTypeReadings` in `IT.psd1` | `ViewTypeReadings` in `EN.psd1` |
 | Riassunto di un elenco lungo nelle viste di allocazione | `<n> servizi del gruppo di risorse <gruppo>` | `<n> services of the resource group <group>` |
 | Parti della decisione con struttura e flusso nel codice | `Struttura nel codice`, `Flusso nel codice` | `Code structure`, `Code flow` |
@@ -617,6 +618,9 @@ testo lo scrive un modello linguistico, e i controlli deterministici verificano 
   la parte che espone, la rete in cui sta, le relazioni che riceve o manda, l'ambiente, i moduli, il
   contenuto contato per livello con `LevelSummaries`), senza tipo di risorsa e senza
   a capo; una frase senza nomi non si scrive, e un livello senza frasi ferma l'esportazione nominandolo.
+  Un nodo che nessuna frase del suo livello descrive, perche' non ospita nulla del modello e nessuna
+  relazione lo raggiunge, ha la frase di ripiego `NodeFallbackDescription`, con i moduli che lo dichiarano;
+  una lingua senza la frase di ripiego ferma l'esportazione.
   Un container dei frammenti sta sulla risorsa con
   il suo nome nel codice o su quella che un frammento dichiara in `hosts`. Una risorsa che ospita un
   container o che gira su un piano, di un tipo che le regole non riconoscono, ferma la lettura nominandola.
