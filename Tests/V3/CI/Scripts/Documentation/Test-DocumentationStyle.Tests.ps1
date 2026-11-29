@@ -1709,3 +1709,246 @@ Describe "Funzionalità: Modello linguistico delle pipeline di documentazione" {
         }
     }
 }
+
+# La run che scrive il documento giudica lo stile nel checkout, rispetto al ramo di base: i passi precedenti hanno
+# scritto le sezioni senza salvarle, e la PR della run la apre il consumer dopo l'ultimo passo.
+Describe "Giudizio dello stile nella run del documento (ADR-2234)" {
+    BeforeAll {
+        function New-RunRepository([scriptblock]$Change) {
+            $bare = Join-Path ([IO.Path]::GetTempPath()) "pester-style-run-origin-$(New-Guid)"
+            $root = Join-Path ([IO.Path]::GetTempPath()) "pester-style-run-$(New-Guid)"
+            Invoke-Git init -q --bare -b main $bare | Out-Null
+            Write-Docs (New-Docs) $root
+            Push-Location $root
+            try {
+                Invoke-Git init -q -b main | Out-Null
+                Invoke-Git config core.autocrlf false | Out-Null
+                Invoke-Git add -A | Out-Null
+                Invoke-Git commit -q -m base | Out-Null
+                Invoke-Git remote add origin $bare | Out-Null
+                Invoke-Git push -q origin main | Out-Null
+            }
+            finally { Pop-Location }
+            $repository = @{ Root = $root; Bare = $bare; Findings = Join-Path ([IO.Path]::GetTempPath()) "pester-style-findings-$(New-Guid).md" }
+            Write-RunChange $repository $Change
+            return $repository
+        }
+
+        function Write-RunChange($Repository, [scriptblock]$Change) {
+            $docs = New-Docs
+            & $Change $docs
+            Write-Docs $docs $Repository.Root
+        }
+
+        # Una run dopo una run fallita: un checkout nuovo del ramo di base con lo stesso lavoro dei passi precedenti.
+        function New-RunCheckout($Repository, [scriptblock]$Change) {
+            Remove-Item -Recurse -Force $Repository.Root
+            git -c core.autocrlf=false clone -q $Repository.Bare $Repository.Root 2>&1 | Out-Null
+            Invoke-Git -C $Repository.Root config core.autocrlf false | Out-Null
+            Write-RunChange $Repository $Change
+        }
+
+        function Get-RunEnvironment($Repository, [hashtable]$Overrides = @{}) {
+            $environment = Get-FixEnvironment @{ TARGET_BRANCH = ''; SOURCE_BRANCH = ''; STYLE_BASE_BRANCH = 'main'; STYLE_RUN_TARGET_BRANCH = 'staging'; STYLE_FINDINGS_FILE = $Repository.Findings; STYLE_CACHE_FILE = '' }
+            foreach ($name in $Overrides.Keys) { $environment[$name] = $Overrides[$name] }
+            return $environment
+        }
+
+        function Invoke-RunStyleCheck($Repository, [hashtable]$Overrides = @{}) {
+            return Invoke-StyleCheck -Root $Repository.Root -Mode 'enforce' -Environment (Get-RunEnvironment $Repository $Overrides)
+        }
+
+        function Get-OriginBranches($Repository) {
+            return @(Invoke-Git -C $Repository.Bare for-each-ref --format='%(refname)')
+        }
+
+        function Remove-RunRepository($Repository) {
+            Remove-Item -Recurse -Force $Repository.Root, $Repository.Bare, $Repository.Findings -ErrorAction SilentlyContinue
+        }
+
+        $script:Filled = { param($d) Edit-Docs $d 'docs/architecture/02-vincoli.md' 'gira su Azure.' "gira su Azure.`n`nÈ importante sottolineare che i dati restano in Italia." }
+    }
+
+    Context "Le correzioni restano nel checkout" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+            $repository = New-RunRepository $Filled
+            $res = Invoke-RunStyleCheck $repository
+            $judged = @(Get-JudgedFiles)
+            $vincoli = [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md'))
+        }
+
+        AfterAll { Remove-RunRepository $repository }
+
+        It "Si giudicano solo i file che differiscono dal ramo di base" {
+            $judged | Select-Object -Unique | Should -Be @('02-vincoli.md')
+        }
+
+        It "La correzione validata entra nel checkout, senza commit" {
+            $vincoli | Should -BeLike '*I dati restano in Italia.*' -Because $res.Output
+            $vincoli | Should -Not -BeLike '*È importante*'
+            "$(Invoke-Git -C $repository.Root log -1 --format=%s)".Trim() | Should -Be 'base'
+        }
+
+        It "Nessun ramo di PR si pubblica: solo il ramo di appoggio della run, con il file e il registro" {
+            Get-OriginBranches $repository | Should -Be @('refs/heads/main', 'refs/heads/style-judge/run-staging')
+            (Invoke-Git -C $repository.Bare show 'style-judge/run-staging:docs/architecture/02-vincoli.md') -join "`n" | Should -BeLike '*I dati restano in Italia.*'
+            $side = (Invoke-Git -C $repository.Bare show 'style-judge/run-staging:.style-judgements') -join "`n" | ConvertFrom-Json -AsHashtable
+            $side['docs/architecture/02-vincoli.md'].output | Should -Match '^[0-9a-f]{64}$'
+            Invoke-Git -C $repository.Bare log -1 --format=%B style-judge/run-staging | Should -Contain '[skip ci]'
+        }
+
+        It "Il registro dei giudizi resta nel checkout per la PR della run" {
+            $cache = [IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable
+            @($cache.Keys) | Should -Be @('docs/architecture/02-vincoli.md')
+            @($cache['docs/architecture/02-vincoli.md'].findings) | Should -BeNullOrEmpty
+        }
+
+        It "Senza rilievi residui il file dei rilievi non esiste e il passo riesce" {
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            Test-Path $repository.Findings | Should -BeFalse
+        }
+
+        Context "La run dopo una run fallita" {
+            BeforeAll {
+                New-RunCheckout $repository $Filled
+                Reset-Stub
+                $again = Invoke-RunStyleCheck $repository
+                $resumed = [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md'))
+            }
+
+            It "Riprende correzioni e rilievi salvati senza chiamare il modello" {
+                @(Get-StubRequests).Count | Should -Be 0
+                $again.Output | Should -Match 'docs/architecture/02-vincoli\.md: giudizio ripreso senza modello'
+                $resumed | Should -BeLike '*I dati restano in Italia.*'
+                $again.ExitCode | Should -Be 0 -Because $again.Output
+            }
+        }
+
+        Context "Una run che non cambia il testo giudicato" {
+            BeforeAll {
+                Reset-Stub
+                $unchanged = Invoke-RunStyleCheck $repository
+            }
+
+            It "Non paga giudizi" {
+                @(Get-StubRequests).Count | Should -Be 0
+                $unchanged.ExitCode | Should -Be 0 -Because $unchanged.Output
+            }
+        }
+    }
+
+    It "Una ripresa dal ramo di destinazione usa il giudizio gia' integrato" {
+        Reset-Stub
+        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+        $repository = New-RunRepository $Filled
+        try {
+            Invoke-RunStyleCheck $repository | Out-Null
+            Push-Location $repository.Root
+            try {
+                Invoke-Git checkout -q -b staging | Out-Null
+                Invoke-Git add -A | Out-Null
+                Invoke-Git commit -q -m 'docs: document of staging' | Out-Null
+                Invoke-Git push -q origin staging | Out-Null
+                Invoke-Git push -q origin --delete style-judge/run-staging | Out-Null
+            }
+            finally { Pop-Location }
+            New-RunCheckout $repository $Filled
+            Reset-Stub
+            $again = Invoke-RunStyleCheck $repository
+            @(Get-StubRequests).Count | Should -Be 0
+            [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md')) | Should -BeLike '*I dati restano in Italia.*'
+            $again.ExitCode | Should -Be 0 -Because $again.Output
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
+    It "Un ramo di base assente dall'origin ferma il passo nominandolo" {
+        Reset-Stub
+        $repository = New-RunRepository $Filled
+        try {
+            $res = Invoke-RunStyleCheck $repository @{ STYLE_BASE_BRANCH = 'assente' }
+            $res.ExitCode | Should -Be 1
+            Get-Issues $res.Output | Where-Object { $_ -match 'ramo di base assente' } | Should -Not -BeNullOrEmpty -Because $res.Output
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
+    It "Le correzioni che rompono i controlli oggettivi si scartano e restano come rilievo" {
+        Reset-Stub
+        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati, che restano in Italia in ogni ambiente e in ogni regione scelta per la piattaforma e per tutte le sue parti, restano' })
+        $repository = New-RunRepository $Filled
+        try {
+            $res = Invoke-RunStyleCheck $repository @{ STYLE_MAX_ROUNDS = '1' }
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md')) | Should -BeLike '*È importante sottolineare che i dati*'
+            [IO.File]::ReadAllText($repository.Findings) | Should -Match '`docs/architecture/02-vincoli\.md`'
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
+    It "Senza ramo di base il passo resta quello della PR del controllo di qualita'" {
+        Reset-Stub
+        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+        $repository = New-OriginRepository $Filled
+        try {
+            $res = Invoke-StyleCheck -Root $repository.Root -Mode 'enforce' -Environment (Get-FixEnvironment @{ STYLE_BASE_BRANCH = ''; STYLE_RUN_TARGET_BRANCH = '' })
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            Invoke-Git -C $repository.Bare log -1 --format=%B feature | Should -Contain 'Style-Judge-Done: docs/architecture/02-vincoli.md'
+            Test-Path (Join-Path $repository.Root '.style-judgements') | Should -BeFalse
+        }
+        finally { Remove-Repository $repository }
+    }
+
+    It "documentation-style.yaml riceve baseBranch, findingsFile e cacheFile e non gira dopo la promozione della bozza" {
+        $template = [IO.File]::ReadAllText((Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Common/Steps/documentation-style.yaml")) -replace "`r`n", "`n"
+        foreach ($name in 'baseBranch', 'targetBranch', 'findingsFile', 'cacheFile') { $template | Should -Match "(?m)^  - name: $name$" }
+        ([regex]::Matches($template, '(?m)^        STYLE_BASE_BRANCH: \$\{\{ parameters\.baseBranch \}\}$')).Count | Should -Be 2
+        ([regex]::Matches($template, '(?m)^        STYLE_FINDINGS_FILE: \$\{\{ parameters\.findingsFile \}\}$')).Count | Should -Be 2
+        ([regex]::Matches($template, "(?m)^      condition: and\(succeeded\(\), ne\(variables\['documentationPromoted'\], 'True'\)\)$")).Count | Should -Be 2
+    }
+}
+
+# Lo scenario del requisito «Un documento, una run, una PR» sui rilievi di stile che la correzione non risolve, con il
+# testo dei criteri di accettazione: la PR della run riceve il file dei rilievi come descrizione.
+Describe "Funzionalità: Un documento, una run, una PR" {
+
+    Context "Scenario: Difetti di stile che restano" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(@{ match = 'gira su Azure in Italia'; rule = $Filler; find = 'testo assente'; replacement = 'gira in Italia' })
+            $bare = Join-Path ([IO.Path]::GetTempPath()) "pester-style-run-origin-$(New-Guid)"
+            $root = Join-Path ([IO.Path]::GetTempPath()) "pester-style-run-$(New-Guid)"
+            $findings = Join-Path ([IO.Path]::GetTempPath()) "pester-style-findings-$(New-Guid).md"
+            Invoke-Git init -q --bare -b main $bare | Out-Null
+            Write-Docs (New-Docs) $root
+            Push-Location $root
+            try {
+                Invoke-Git init -q -b main | Out-Null
+                Invoke-Git config core.autocrlf false | Out-Null
+                Invoke-Git add -A | Out-Null
+                Invoke-Git commit -q -m base | Out-Null
+                Invoke-Git remote add origin $bare | Out-Null
+                Invoke-Git push -q origin main | Out-Null
+            }
+            finally { Pop-Location }
+            $docs = New-Docs
+            Edit-Docs $docs 'docs/architecture/02-vincoli.md' 'gira su Azure.' 'gira su Azure in Italia.'
+            Write-Docs $docs $root
+            $res = Invoke-StyleCheck -Root $root -Mode 'enforce' -Environment (Get-FixEnvironment @{ TARGET_BRANCH = ''; SOURCE_BRANCH = ''; STYLE_BASE_BRANCH = 'main'; STYLE_RUN_TARGET_BRANCH = 'main'; STYLE_FINDINGS_FILE = $findings; STYLE_CACHE_FILE = '' })
+            $text = if (Test-Path $findings) { [IO.File]::ReadAllText($findings) } else { '' }
+            $template = [IO.File]::ReadAllText((Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Common/Steps/azureRepos-pull-request.yaml"))
+        }
+
+        AfterAll { Remove-Item -Recurse -Force $root, $bare, $findings -ErrorAction SilentlyContinue }
+
+        It "Allora la descrizione della PR elenca i rilievi residui con il documento" {
+            $text | Should -Match '^Rilievi di stile che restano nel documento:' -Because $res.Output
+            $text | Should -Match "(?m)^- ``docs/architecture/02-vincoli\.md``: .*$([regex]::Escape($Filler)).*gira su Azure in Italia"
+            $template | Should -Match 'descriptionFile'
+            $res.ExitCode | Should -Be 0 -Because 'i rilievi residui non fermano la run'
+            Get-Issues $res.Output 'warning' | Where-Object { $_ -match 'gira su Azure in Italia' } | Should -Not -BeNullOrEmpty
+        }
+    }
+}
