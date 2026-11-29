@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ── CI Step: Verifica delle sorgenti del documento ────────────────────────────
+#
+# Controllo di qualita' dei file generati del documento (V3/CI/Scripts/Documentation/Test-DocumentSources.ps1): legge
+# sourcesFile del checkout, scritto dalla run del documento (documentation-sources.yaml), e confronta l'impronta
+# SHA-256 registrata di ogni file in generatedPaths con il file presente. Un file generato diverso dalla sua impronta,
+# un file generato non registrato o una voce registrata senza file e' un rilievo che nomina il file. Senza
+# sourcesFile una PR che cambia file generati rispetto a targetBranch e' respinta, una PR che non li tocca passa. Il
+# passo non rigenera nulla e non chiama nessun modello: un cambio dei template integrato dopo l'apertura della PR non
+# la respinge. Il checkout deve portare il ramo di destinazione (fetchDepth: 0).
+#
+# Riusato da:
+#   il consumer, nel controllo di qualita' delle PR del documento (es. fra i diagramSteps di quality-arc42.yaml)
+#
+# Parametri
+# ─────────
+#   mode               → 'off' | 'warn' (segnala senza bloccare) | 'enforce' (default)
+#   generatedPaths     → cartelle o file generati del documento (default: docs/architecture/c4/generated)
+#   sourcesFile        → file delle sorgenti del documento (default: .document-sources)
+#   targetBranch       → ramo di destinazione della PR (default: $(System.PullRequest.TargetBranch))
+#   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: mode
+    type: string
+    default: 'enforce'
+    values: ['off', 'warn', 'enforce']
+
+  - name: generatedPaths
+    type: object
+    default:
+      - 'docs/architecture/c4/generated'
+
+  - name: sourcesFile
+    type: string
+    default: '.document-sources'
+
+  - name: targetBranch
+    type: string
+    default: '$(System.PullRequest.TargetBranch)'
+
+  - name: templatesDirectory
+    type: string
+    default: '$(Pipeline.Workspace)/pipeline-templates'
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+steps:
+  - task: PowerShell@2
+    displayName: 'Document sources (${{ parameters.mode }})'
+    inputs:
+      filePath: '${{ parameters.templatesDirectory }}/V3/CI/Scripts/Documentation/Test-DocumentSources.ps1'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      pwsh: true
+    env:
+      GATE_MODE: ${{ parameters.mode }}
+      DOCUMENT_GENERATED_PATHS: ${{ join(';', parameters.generatedPaths) }}
+      DOCUMENT_SOURCES_FILE: ${{ parameters.sourcesFile }}
+      TARGET_BRANCH: ${{ parameters.targetBranch }}

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Registra nel documento, in DRAFT_SOURCES_FILE, il ramo, il commit e l'albero git di ogni repository sorgente che
-# la run sul ramo di bozza documenta, e il repository, il commit e l'albero git dei passi in DRAFT_TEMPLATES_DIRECTORY
-# che la scrivono (DocumentationDraft.ps1): la promozione confronta questi alberi con quelli della run del ramo
-# principale. Una run sul ramo principale non scrive nulla.
+# Registra nel documento, in DOCUMENT_SOURCES_FILE, il ramo, il commit e l'albero git di ogni repository sorgente che
+# la run documenta, il repository, il commit e l'albero git dei passi in DOCUMENT_TEMPLATES_DIRECTORY che la scrivono e
+# l'impronta di ogni file generato (DocumentSources.ps1): la promozione confronta gli alberi della bozza con quelli
+# della run del ramo principale, il controllo di qualita' confronta i file generati con le loro impronte.
 
-. "$PSScriptRoot/DocumentationDraft.ps1"
+. "$PSScriptRoot/DocumentSources.ps1"
 
-try { $draft = Write-DraftSources (Get-DraftSettings) }
+try { $sources = Write-DocumentSources (Get-DocumentSourcesSettings) }
 catch {
-    Write-Host "##vso[task.logissue type=error]sorgenti della bozza: $($_.Exception.Message)"
+    Write-Host "##vso[task.logissue type=error]sorgenti del documento: $($_.Exception.Message)"
     exit 1
 }
-if ($null -eq $draft) { Write-Host 'Ramo di destinazione principale: nessuna bozza da registrare'; exit 0 }
-$draft.sources | ForEach-Object { Write-Host "$($_.repository): $($_.branch) @ $($_.commit), albero $($_.tree)" }
-Write-Host "$($draft.templates.repository) (passi della documentazione): $($draft.templates.commit), albero $($draft.templates.tree)"
+$sources.sources | ForEach-Object { Write-Host "$($_.repository): $($_.branch) @ $($_.commit), albero $($_.tree)" }
+Write-Host "$($sources.templates.repository) (passi della documentazione): $($sources.templates.commit), albero $($sources.templates.tree)"
+Write-Host "File generati registrati: $($sources.generated.Count)"
 exit 0

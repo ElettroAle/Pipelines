@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 #Requires -Modules Pester
 
 <#
@@ -7,7 +9,8 @@
 .DESCRIPTION
     Ogni test costruisce il repository delle decisioni, con un bare repo come origin e il punto di
     partenza registrato su 'main', e una board locale (Fixtures/AzureDevOpsStub.ps1) con le PR dei
-    repository sorgente e i loro Task. La registrazione gira nel checkout come in pipeline.
+    repository sorgente, i loro Task e i work item aperti dei rifiuti. La registrazione gira nel checkout come
+    in pipeline e non salva commit.
 #>
 
 BeforeAll {
@@ -55,8 +58,8 @@ BeforeAll {
         return @{ Root = $root; Work = $work; Origin = $origin }
     }
 
-    function Set-Board([object[]]$Integrations = @(), [hashtable]$WorkItems = @{}) {
-        $routes = New-AzureDevOpsRoutes $Project $Integrations $WorkItems @('Negozio.Api', 'Negozio.Infra')
+    function Set-Board([object[]]$Integrations = @(), [hashtable]$WorkItems = @{}, [int[]]$OpenWorkItems = @()) {
+        $routes = New-AzureDevOpsRoutes $Project $Integrations $WorkItems @('Negozio.Api', 'Negozio.Infra') -OpenWorkItems $OpenWorkItems
         Set-AzureDevOpsRoutes $Stub $routes
         return $routes
     }
@@ -84,7 +87,11 @@ BeforeAll {
     }
 
     function Get-BugRequests {
-        return @(Get-AzureDevOpsRequests $Stub | Where-Object { $_.Method -eq 'POST' })
+        return @(Get-AzureDevOpsRequests $Stub | Where-Object { $_.Method -eq 'POST' -and $_.Path -match '/wit/workitems/' })
+    }
+
+    function Get-PatchRequests {
+        return @(Get-AzureDevOpsRequests $Stub | Where-Object { $_.Method -eq 'PATCH' })
     }
 
     function Direct([int]$Id, [int[]]$WorkItems, [string]$Closed = '2026-02-01T10:00:00Z') {
@@ -308,31 +315,76 @@ Describe 'Register-Decisions' {
         @(Get-NewDecisions).Name | Should -Be @('0004-recuperata.md')
     }
 
-    It 'unisce la registrazione ancora aperta: numeri diversi, Task e work item non ripetuti' {
+    It 'una bozza riparte dal punto di partenza del ramo di base e registra di nuovo le stesse decisioni (ADR-2232)' {
         $script:Repository = New-DecisionsRepository
         Set-RegistrationEnvironment
-        $work = $script:Repository.Work
-        Set-Board @((Direct 1303 @(1603)), (Direct 1306 @(1606))) @{ 1603 = @{ Description = New-TaskAdr 'Prima integrazione' }; 1606 = @{ Description = '' } } | Out-Null
-        Invoke-Registration | Out-Null
-        Invoke-Git $work checkout -q -b decisions/register | Out-Null
-        Invoke-Git $work add -A | Out-Null
-        Invoke-Git $work commit -q -m 'registrazione aperta' | Out-Null
-        Invoke-Git $work push -q origin decisions/register | Out-Null
-        Invoke-Git $work checkout -q main | Out-Null
+        Set-Board @(Direct 1303 @(1603)) @{ 1603 = @{ Description = New-TaskAdr 'Prima integrazione' } } | Out-Null
+        [IO.File]::WriteAllText((Join-Path $script:Repository.Work '.decisions-baseline'), "2026-06-01T00:00:00Z`n")
+        $env:TARGET_BRANCH = 'staging'
+        $env:SOURCE_BRANCH = 'main'
+        $env:BASE_BRANCH = 'main'
+        try { $outcome = Invoke-Registration }
+        finally { Remove-Item env:TARGET_BRANCH, env:SOURCE_BRANCH, env:BASE_BRANCH -ErrorAction SilentlyContinue }
 
-        Start-Sleep -Milliseconds 1100
-        $secondClosed = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        Set-Board @((Direct 1303 @(1603)), (Direct 1306 @(1606)), (Direct 1304 @(1604) $secondClosed)) @{
-            1603 = @{ Description = New-TaskAdr 'Prima integrazione' }
-            1604 = @{ Description = New-TaskAdr 'Seconda integrazione' }
-            1606 = @{ Description = '' }
-        } | Out-Null
+        $outcome.Status | Should -Be 'registered'
+        @(Get-NewDecisions).Name | Should -Be @('0004-prima-integrazione.md')
+        "$(Invoke-Git $script:Repository.Work log -1 --format=%s)".Trim() | Should -Be 'corpus'
+        @(Invoke-Git $script:Repository.Origin for-each-ref --format='%(refname)') | Should -Be @('refs/heads/main')
+    }
+
+    It 'senza il ramo di base nell''origin registra il punto di partenza' {
+        $script:Repository = New-DecisionsRepository
+        Set-RegistrationEnvironment
+        Set-Board @(Direct 1300 @(1600)) @{ 1600 = @{ Description = New-TaskAdr 'Scelta' } } | Out-Null
+        $env:BASE_BRANCH = 'assente'
+        try { $outcome = Invoke-Registration }
+        finally { Remove-Item env:BASE_BRANCH -ErrorAction SilentlyContinue }
+
+        $outcome.Status | Should -Be 'baseline'
         Get-NewDecisions | Should -BeNullOrEmpty
+    }
 
-        Invoke-Registration | Out-Null
+    It 'aggiorna con un commento il work item ancora aperto dello stesso Task invece di aprirne un altro (ADR-2237)' {
+        $script:Repository = New-DecisionsRepository
+        Set-RegistrationEnvironment
+        Set-Board @(Direct 1306 @(1606)) @{ 1606 = @{ Description = '' } } -OpenWorkItems @(8123) | Out-Null
 
-        @(Get-NewDecisions).Name | Should -Be @('0004-prima-integrazione.md', '0005-seconda-integrazione.md')
+        $outcome = Invoke-Registration
+
+        $outcome.Status | Should -Be 'rejected'
+        $outcome.WorkItems | Should -Be @(8123)
         Get-BugRequests | Should -BeNullOrEmpty
+        $patch = @(Get-PatchRequests)
+        $patch.Count | Should -Be 1
+        $patch[0].Path | Should -Be "/$Project/_apis/wit/workitems/8123"
+        ($patch[0].Body | ConvertFrom-Json).path | Should -Be '/fields/System.History'
+        $query = (@(Get-AzureDevOpsRequests $Stub | Where-Object Path -Like '*/wit/wiql')[0].Body | ConvertFrom-Json).query
+        $query | Should -Match "\[System\.Tags\] CONTAINS '$([regex]::Escape((Get-FailureTag 'decision-registration|main|1606')))'"
+        $query | Should -Match "\[System\.WorkItemType\] = 'Bug'"
+    }
+
+    It 'chiude il work item del Task quando la sua decisione entra (ADR-2237)' {
+        $script:Repository = New-DecisionsRepository
+        Set-RegistrationEnvironment
+        Set-Board @(Direct 1300 @(1600)) @{ 1600 = @{ Description = New-TaskAdr 'Ora entra' } } -OpenWorkItems @(8124) | Out-Null
+
+        $outcome = Invoke-Registration
+
+        $outcome.Status | Should -Be 'registered'
+        $operations = @((Get-PatchRequests)[0].Body | ConvertFrom-Json)
+        ($operations | Where-Object path -EQ '/fields/System.State').value | Should -Be 'Closed'
+        ($operations | Where-Object path -EQ '/fields/System.History').value | Should -Match '0004-ora-entra'
+    }
+
+    It 'registra anche se la board non chiude il work item risolto' {
+        $script:Repository = New-DecisionsRepository
+        Set-RegistrationEnvironment
+        $routes = Set-Board @(Direct 1300 @(1600)) @{ 1600 = @{ Description = New-TaskAdr 'Chiusura mancata' } }
+        $routes["POST /$Project/_apis/wit/wiql"] = @{ status = 500; body = @{ message = 'board non disponibile' } }
+        Set-AzureDevOpsRoutes $Stub $routes
+
+        (Invoke-Registration).Status | Should -Be 'registered'
+        @(Get-NewDecisions).Name | Should -Be @('0004-chiusura-mancata.md')
     }
 
     It 'ricava il nome dal titolo del Task se l''ADR non ha un titolo, senza accenti' {
@@ -352,7 +404,7 @@ Describe 'Register-Decisions' {
         { Get-RegistrationSettings } | Should -Throw '*ADR_REGISTER_SOURCES*'
     }
 
-    It 'come passo della pipeline pubblica la variabile della PR e chiude con un avviso per un work item' {
+    It 'come passo della pipeline scrive nel checkout senza chiedere una PR e chiude con un avviso per un work item' {
         $script:Repository = New-DecisionsRepository
         Set-RegistrationEnvironment
         Set-Board @((Direct 1300 @(1600)), (Direct 1306 @(1606))) @{ 1600 = @{ Description = New-TaskAdr 'Entra' }; 1606 = @{ Description = '' } } | Out-Null
@@ -362,7 +414,7 @@ Describe 'Register-Decisions' {
         finally { Pop-Location }
 
         $LASTEXITCODE | Should -Be 0
-        $output | Should -Contain '##vso[task.setvariable variable=decisionRegistrationChanged]True'
+        ($output -join "`n") | Should -Not -Match 'task\.setvariable'
         ($output -join "`n") | Should -Match 'type=warning\]Decisioni non registrate, work item 9001'
         @(Get-NewDecisions).Name | Should -Be @('0004-entra.md')
     }

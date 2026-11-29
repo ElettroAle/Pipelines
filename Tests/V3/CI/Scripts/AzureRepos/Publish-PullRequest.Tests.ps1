@@ -383,6 +383,18 @@ Describe 'Publish-PullRequest' {
         (Get-StubRequests | Where-Object method -EQ 'POST').body.description | Should -Be "Parte rigenerata.`n`nCorrezioni:`n- tolto un sistema esterno"
     }
 
+    It 'aggiunge alla descrizione i file di piu'' passi, nell''ordine e solo quelli che esistono' {
+        Reset-Stub
+        $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
+        Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
+        $notes = New-Directory 'notes'
+        [IO.File]::WriteAllText((Join-Path $notes 'decisioni.md'), "Decisioni registrate.`n")
+        [IO.File]::WriteAllText((Join-Path $notes 'stile.md'), "Rilievi di stile residui.`n")
+        $files = @((Join-Path $notes 'decisioni.md'), (Join-Path $notes 'assente.md'), (Join-Path $notes 'stile.md')) -join ';'
+        Invoke-PullRequest $checkout @{ PULL_REQUEST_DESCRIPTION_FILE = $files } | Out-Null
+        (Get-StubRequests | Where-Object method -EQ 'POST').body.description | Should -Be "Parte rigenerata.`n`nDecisioni registrate.`n`nRilievi di stile residui."
+    }
+
     It 'non cambia la descrizione se il file non esiste' {
         Reset-Stub
         $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }

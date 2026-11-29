@@ -21,14 +21,14 @@ Tests/
     │   │   └── Fixtures/Documentation/  # Documento valido e template arc42 italiano ufficiale, usati dai test della documentazione
     │   ├── Adr/                # Test-AdrCorpus, Test-DecisionClasses, Repair-DecisionClasses
     │   ├── Arc42/              # Test-Arc42Document, Publish-Arc42Wiki, PlantUml
-    │   ├── AzureBoards/        # Test-PullRequestSources, PullRequestSourcesTemplates
+    │   ├── AzureBoards/        # Test-PullRequestSources, PullRequestSourcesTemplates, FailureReport (board con stato in Fixtures/BoardStub.ps1)
     │   │   └── Fixtures/       # Letture di un Word e di un PDF di Chrome: titoli numerati, indice, testo, link, immagini
     │   ├── Pandoc/             # Pandoc
     │   ├── Browser/            # Browser
     │   ├── C4/                 # Lettori, testo, scrittore e verifica del modello C4
     │   │   └── Fixtures/       # Repository sorgente finti, lettore del consumer, finto modello del testo
     │   ├── Mermaid/            # Test-MermaidDiagrams, Test-DiagramFlows, Sync-DiagramLabels, Repair-DiagramFlows
-    │   ├── Documentation/      # Test-Documentation, Test-DocumentationStyle, Update-Documentation, DraftWorkBranchTemplates
+    │   ├── Documentation/      # Test-Documentation, Test-DocumentationStyle, Update-Documentation, DocumentSources
     │   ├── LanguageModel/      # LanguageModel, Foundry, Anthropic
     │   │   └── Fixtures/       # Endpoint finto di un fornitore, Azure CLI finta che segna se viene chiamata
     │   ├── Reference/          # Publish-Reference, ReferenceLinks, ReferenceSources, ReferenceTemplates
@@ -302,6 +302,7 @@ Il modello è sostituito da un endpoint locale che risponde come Azure OpenAI, o
 | Giudizio delle decisioni | Regola delle decisioni violata (decisione e regola nominate); regola delle sezioni non applicata a una decisione; decisione respinta non giudicata; correzione di una decisione accettata alla versione portata dalla PR, senza versione nuova; titolo di una decisione nuova corretto con la riga dell'indice, che conta come giudicata |
 | Titoli e correzioni verificate | Titolo di secondo livello di una sezione corretto con il rimando alla sua ancora; paragrafo aggiunto che non toglie la violazione annullato, con il motivo nel rilievo |
 | Configurazione e modalità | Guida indicata dal parametro, guida mancante, endpoint assente, `warn`, `off` |
+| Giudizio dello stile nella run del documento | Con `STYLE_BASE_BRANCH` solo i file che differiscono dal ramo di base; correzioni nel checkout senza commit né rami di PR, solo il ramo di appoggio della run con il registro dei giudizi; ripresa senza modello dal ramo di appoggio dopo una run fallita e dal ramo di destinazione; correzioni che rompono i controlli oggettivi scartate e riportate come rilievo; rilievi residui nel file dei rilievi senza far fallire il passo; senza ramo di base il passo della PR non cambia |
 | Modello linguistico delle pipeline di documentazione | Con il fornitore `anthropic` il giudizio chiede la risposta a `claude-sonnet-5-5` su `/v1/messages` con la chiave Anthropic, senza token Entra ID né Azure CLI; con `foundry` al deployment dichiarato sulle chat completions; senza `ANTHROPIC_API_KEY` il passo fallisce nominando la chiave |
 
 #### `LanguageModel.Tests.ps1`, `Foundry.Tests.ps1`, `Anthropic.Tests.ps1`, `LanguageModelTemplates.Tests.ps1`
@@ -348,14 +349,23 @@ funzioni di espressione di Azure Pipelines che usano (`and`, `not`, `eq`, `ne`, 
 | Gate sulle fonti della PR nel modulo di quality GitFlow | `ValidatePRSources` gira sulla PR verso `dev` in `enforce` (`refs/heads/dev` e `dev`), non verso `main` o `staging`, non in una run che non e' una PR, non in `off`; piu' rami scelti dal consumer; default `off` su `dev` nel modulo e nei due entry point, che inoltrano i parametri; job condiviso con checkout del repo dei template e step delle fonti, riusato dalla pipeline agnostica |
 | BuildAndTest dopo i gate della PR | Dipende da `ValidatePRTitle` e `ValidatePRSources`; parte con ogni combinazione di `Succeeded`, `SucceededWithIssues`, `Skipped`, non parte se uno dei due fallisce |
 
-#### `DraftWorkBranchTemplates.Tests.ps1`
+#### `DocumentSources.Tests.ps1`
 
-Il nome del ramo di lavoro si legge dal testo di `adr-register.yaml` e `documentation-update.yaml` e si valuta come
-farebbe l'espansione; il push si prova su un origin bare locale che ha già il ramo di lavoro di main.
+Il repository del documento, i repository sorgente e quello dei template hanno ciascuno un origin bare locale; la PR
+della run si apre con `Publish-PullRequest.ps1` verso l'endpoint locale di Azure Repos.
 
 | Suite | Scenario testato |
 |---|---|
-| Rami di lavoro della bozza accanto a quelli di main | Push del ramo di lavoro della bozza riuscito mentre esiste quello di main; stessa espressione in ogni punto che compone il ramo; su main il ramo di default; sulla bozza il ramo del documento come suffisso dopo un trattino, mai cartella del ramo di main o del ramo del documento né dentro la loro |
+| Un documento, una run, una PR | Main riceve esattamente il lavoro di staging senza stesure del modello; un cambio dei template non respinge le PR aperte; un file generato modificato a mano fa fallire il gate con il nome del file |
+| Sorgenti, promozione e verifica | Alberi e impronte dei file generati in `.document-sources`; bozza copiata nel checkout senza PR; ostacoli alla promozione; file generati in più, in meno o cambiati senza il file delle sorgenti; nessun passo del documento apre PR o rami |
+
+#### `FailureReport.Tests.ps1`
+
+La board è locale e con stato (`Fixtures/BoardStub.ps1`): work item, commenti, stati e timeline della build.
+
+| Suite | Scenario testato |
+|---|---|
+| Un guasto che si ripete | Un solo Bug per causa aggiornato a ogni run fallita e chiuso alla prima run riuscita; cause diverse con work item diversi; un errore della board non ferma il job |
 
 #### `ScenarioCoverage.Tests.ps1` (14 suite, 25 test)
 

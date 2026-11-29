@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Aggiornamento della documentazione dopo un cambiamento arrivato nel ramo principale
-# (Update-Documentation.ps1). Il cambiamento sono i commit, dal punto di partenza registrato in un file del
-# repository, che toccano le cartelle osservate: i commit degli aggiornamenti precedenti toccano anche il
-# punto di partenza e restano fuori. Il modello linguistico riscrive i documenti che il cambiamento tocca;
-# le verifiche della documentazione giudicano ogni stesura, e una stesura che porta rilievi nuovi torna al
-# modello con i motivi dello scarto. Il punto di partenza avanza con i documenti, nella stessa PR: con il
-# modello non disponibile resta dov'e', e la run successiva riprende lo stesso cambiamento. Il ramo di
-# destinazione, quello principale o un ramo di bozza, compare nel titolo del work item di un rifiuto.
+# Aggiornamento della documentazione nella run del documento (Update-Documentation.ps1). Il cambiamento e' la
+# differenza delle cartelle osservate fra il ramo di base del documento e il checkout, dove i passi precedenti della
+# run hanno scritto modello e decisioni. Il modello linguistico riscrive i documenti che il cambiamento tocca; le
+# verifiche della documentazione giudicano ogni stesura, e una stesura che porta rilievi nuovi torna al modello con i
+# motivi dello scarto. Il testo registra l'impronta del cambiamento che ha documentato: se il documento del ramo di
+# destinazione porta la stessa impronta, il passo ne riprende il testo senza chiamare il modello, cosi' il lavoro
+# pagato non si ripaga. Il passo non apre PR: la PR della run porta i documenti. Un rifiuto a ogni stesura ha un solo
+# work item per ramo di destinazione, aggiornato a ogni run e chiuso quando un aggiornamento riesce.
 
 . "$PSScriptRoot/../LanguageModel/LanguageModel.ps1"
 . "$PSScriptRoot/../Common/DocumentLanguage.ps1"
+. "$PSScriptRoot/../AzureBoards/FailureWorkItems.ps1"
 
 $DefaultVerifications = @('Adr/Test-AdrCorpus.ps1', 'Arc42/Test-Arc42Document.ps1', 'Documentation/Test-Documentation.ps1', 'Mermaid/Test-MermaidDiagrams.ps1', 'Mermaid/Test-DiagramFlows.ps1')
 $DecisionFilePattern = '^\d{4}-[a-z0-9-]+\.md$'
 $RequestTimeoutSeconds = 900
-$WorkItemTitleLength = 255
 
 $UpdateInstructions = @'
 Aggiorni la documentazione di architettura dopo un cambiamento arrivato nel ramo principale. Il messaggio
@@ -66,7 +66,7 @@ function Get-UpdateSettings {
         DecisionsDirectory = $decisions
         Guides             = Split-List $env:DOCS_UPDATE_GUIDES
         ChangePaths        = if ($changePaths) { $changePaths } else { @($decisions, "$docs/c4/generated") }
-        BaselineFile       = Get-Setting $env:DOCS_UPDATE_BASELINE '.documentation-baseline'
+        ChangeFile         = Get-Setting $env:DOCS_UPDATE_CHANGE_FILE '.documentation-change'
         Verifications      = if ($verifications) { $verifications } else { $DefaultVerifications }
         MaxDrafts          = [math]::Max(1, [int](Get-Setting $env:DOCS_UPDATE_MAX_DRAFTS '3'))
         StyleGuide         = Get-Setting $env:STYLE_GUIDE ''
@@ -79,6 +79,7 @@ function Get-UpdateSettings {
         ReasoningEffort    = Get-Setting $env:DOCS_UPDATE_REASONING_EFFORT 'high'
         MaxTokens          = [int]"0$env:DOCS_UPDATE_MAX_TOKENS"
         AccessToken        = $env:DOCS_UPDATE_TOKEN
+        BaseBranch         = (Get-Setting $env:BASE_BRANCH 'main') -replace '^refs/heads/', ''
         TargetBranch       = (Get-Setting $env:TARGET_BRANCH 'main') -replace '^refs/heads/', ''
     }
 }
@@ -97,44 +98,77 @@ function Invoke-UpdateGit {
     return @($output | ForEach-Object { "$_" })
 }
 
-function Read-Baseline($Settings) {
-    $path = Get-FullPath $Settings.BaselineFile
-    if (-not (Test-Path $path -PathType Leaf)) { return $null }
-    return ([IO.File]::ReadAllText($path)).Trim()
+function Get-ContentFingerprint([string]$Text) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Text -replace "`r`n", "`n"))
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
 }
 
-function Save-Baseline($Settings, [string]$Commit) {
-    $path = Get-FullPath $Settings.BaselineFile
-    New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
-    [IO.File]::WriteAllText($path, "$Commit`n")
+function Get-UpdateGitAuthorization {
+    if ($env:SYSTEM_ACCESSTOKEN) { return @('-c', "http.extraheader=AUTHORIZATION: bearer $env:SYSTEM_ACCESSTOKEN") }
+    return @()
 }
 
-function Assert-BaselineInHistory([string]$Baseline) {
-    git cat-file -e "$Baseline^{commit}" 2>$null
+# Il ramo arriva come refs/remotes/origin/<ramo>; un ramo che non esiste ancora, come la bozza alla prima run, non
+# ha riferimento.
+function Get-BranchReference([string]$Branch) {
+    $authorization = Get-UpdateGitAuthorization
+    if (-not "$(Invoke-UpdateGit @authorization ls-remote origin "refs/heads/$Branch")".Trim()) { return $null }
+    Invoke-UpdateGit @authorization fetch -q origin "+refs/heads/${Branch}:refs/remotes/origin/$Branch" | Out-Null
+    return "refs/remotes/origin/$Branch"
+}
+
+# Il checkout porta file scritti e non salvati dai passi precedenti, anche nuovi: un indice a parte li confronta con
+# il ramo di base senza toccare l'indice del checkout. L'indice prende tutto il checkout perche' git rifiuta una
+# cartella osservata che non esiste ancora, come il modello generato alla prima run.
+function Invoke-WorkingTreeDiff($Settings, [string]$Base, [string[]]$Options) {
+    $index = [IO.Path]::GetTempFileName()
+    $previous = $env:GIT_INDEX_FILE
+    try {
+        $env:GIT_INDEX_FILE = $index
+        Invoke-UpdateGit read-tree HEAD | Out-Null
+        Invoke-UpdateGit add -A | Out-Null
+        $diff = @('-c', 'core.quotePath=false', 'diff', '--cached', '--no-color', '--no-ext-diff') + $Options + @($Base, '--') + $Settings.ChangePaths
+        return @(Invoke-UpdateGit @diff)
+    }
+    finally {
+        $env:GIT_INDEX_FILE = $previous
+        Remove-Item $index -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-Change($Settings) {
+    $base = Get-BranchReference $Settings.BaseBranch
+    if (-not $base) { throw "ramo di base $($Settings.BaseBranch) assente dall'origin" }
+    $files = @(Invoke-WorkingTreeDiff $Settings $base @('--name-only') | Where-Object { $_ })
+    if (-not $files) { return @{ Files = @(); Text = ''; Fingerprint = ''; Subjects = @() } }
+    $text = (Invoke-WorkingTreeDiff $Settings $base @()) -join "`n"
+    return @{ Files = $files; Text = $text; Fingerprint = Get-ContentFingerprint $text; Subjects = $files }
+}
+
+function Read-DocumentedChange($Settings) {
+    $target = Get-BranchReference $Settings.TargetBranch
+    if (-not $target) { return $null }
+    $object = "${target}:$($Settings.ChangeFile -replace '\\', '/' -replace '^\./', '')"
+    git cat-file -e $object 2>$null
     $found = $LASTEXITCODE -eq 0
     $global:LASTEXITCODE = 0
-    if (-not $found) { throw "punto di partenza $Baseline assente dalla storia: il checkout deve portare tutta la storia (fetchDepth: 0)" }
+    if (-not $found) { return $null }
+    $record = (Invoke-UpdateGit show $object) -join "`n" | ConvertFrom-Json
+    return @{ Reference = $target; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
 }
 
-function Get-CommitFiles([string]$Commit) {
-    return @(Invoke-UpdateGit diff-tree --no-commit-id --name-only -r $Commit)
+function Save-DocumentedChange($Settings, $Change, [string]$Status, [string[]]$Documents) {
+    $path = Get-FullPath $Settings.ChangeFile
+    New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
+    $record = [ordered]@{ change = $Change.Fingerprint; status = $Status; documents = @($Documents) }
+    [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $record -Depth 3) + "`n")
 }
 
-# I commit di un aggiornamento precedente portano il punto di partenza: le loro modifiche alle cartelle
-# osservate, come la versione nuova di una decisione, non sono un cambiamento da documentare.
-function Get-Change($Settings, [string]$Baseline) {
-    Assert-BaselineInHistory $Baseline
-    $baselinePath = $Settings.BaselineFile -replace '\\', '/' -replace '^\./', ''
-    $revisions = @('rev-list', '--no-merges', '--reverse', "$Baseline..HEAD", '--') + $Settings.ChangePaths
-    $candidates = @(Invoke-UpdateGit @revisions)
-    $commits = @($candidates | Where-Object { $_ -and (Get-CommitFiles $_) -notcontains $baselinePath })
-    $files = @($commits | ForEach-Object { Get-CommitFiles $_ } | Sort-Object -Unique)
-    $subjects = @($commits | ForEach-Object { "$(Invoke-UpdateGit show -s --format='%h %s' $_)" })
-    $text = @($commits | ForEach-Object {
-            $show = @('show', '--no-color', '--format=commit %h %s', $_, '--') + $Settings.ChangePaths
-            (Invoke-UpdateGit @show) -join "`n"
-        }) -join "`n`n"
-    return @{ Commits = $commits; Files = $files; Subjects = $subjects; Text = $text }
+# Il testo che il ramo di destinazione ha gia' scritto per lo stesso cambiamento torna nel checkout com'e'.
+function Restore-DocumentedText($Recorded) {
+    foreach ($document in $Recorded.Documents) {
+        Invoke-UpdateGit restore "--source=$($Recorded.Reference)" --worktree -- $document | Out-Null
+    }
 }
 
 function Get-RepositoryName([string]$Directory) {
@@ -360,25 +394,24 @@ function ConvertTo-HtmlText([string]$Text) {
 }
 
 function Get-RejectionSteps($Origin, $Change, [string[]]$Rejections) {
-    $commits = @($Change.Subjects | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
+    $files = @($Change.Subjects | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
     $reasons = @($Rejections | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
-    return "<p>Cambiamento da documentare: $(ConvertTo-HtmlText $Origin.Label)</p><p>Commit del cambiamento:</p><ul>$commits</ul>" +
+    return "<p>Cambiamento da documentare: $(ConvertTo-HtmlText $Origin.Label)</p><p>File del cambiamento:</p><ul>$files</ul>" +
     "<p>Motivi del rifiuto dell'ultima stesura:</p><ul>$reasons</ul>"
+}
+
+function Get-RejectionKey($Settings) {
+    return "documentation-update|$($Settings.TargetBranch)"
 }
 
 function New-RejectionWorkItem($Settings, $Origin, $Change, [string[]]$Rejections) {
     $title = "Documentazione non aggiornata in $($Settings.TargetBranch): $($Origin.Label)"
-    if ($title.Length -gt $WorkItemTitleLength) { $title = $title.Substring(0, $WorkItemTitleLength) }
-    $fields = @(
-        @{ op = 'add'; path = '/fields/System.Title'; value = $title }
-        @{ op = 'add'; path = '/fields/Microsoft.VSTS.TCM.ReproSteps'; value = Get-RejectionSteps $Origin $Change $Rejections }
-    )
-    $project = [uri]::EscapeDataString("$env:SYSTEM_TEAMPROJECT")
-    $type = [uri]::EscapeDataString($Settings.WorkItemType)
-    $uri = "$("$env:SYSTEM_COLLECTIONURI".TrimEnd('/'))/$project/_apis/wit/workitems/`$${type}?api-version=7.1"
-    $body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $fields -Depth 5))
-    $created = Invoke-RestMethod -Method Post -Uri $uri -Body $body -ContentType 'application/json-patch+json; charset=utf-8' -Headers @{ Authorization = "Bearer $env:SYSTEM_ACCESSTOKEN" }
-    return $created.id
+    return (Publish-FailureWorkItem (New-FailureBoard $Settings.WorkItemType) (Get-RejectionKey $Settings) $title (Get-RejectionSteps $Origin $Change $Rejections)).Id
+}
+
+function Close-RejectionWorkItems($Settings, [string]$Summary) {
+    $html = "<p>La documentazione di $(ConvertTo-HtmlText $Settings.TargetBranch) e' aggiornata: $(ConvertTo-HtmlText $Summary)</p>"
+    Close-FailureWorkItemsQuietly (New-FailureBoard $Settings.WorkItemType) (Get-FailureTag (Get-RejectionKey $Settings)) $html | Out-Null
 }
 
 function Save-Description($Settings, [string]$Text) {
@@ -389,61 +422,63 @@ function Save-Description($Settings, [string]$Text) {
 }
 
 function Format-Description([string]$Text, $Origin, $Change) {
-    $commits = @($Change.Subjects | ForEach-Object { "- $_" }) -join "`n"
-    return "$Text`n`nCambiamento: $($Origin.Label)`n`n$commits`n"
+    $files = @($Change.Subjects | ForEach-Object { "- $_" }) -join "`n"
+    return "$Text`n`nCambiamento: $($Origin.Label)`n`n$files`n"
 }
 
-function New-Outcome([string]$Status, [string]$Message, [bool]$Publish = $false, [string[]]$Paths = @()) {
-    return @{ Status = $Status; Message = $Message; Publish = $Publish; Paths = $Paths }
+function New-Outcome([string]$Status, [string]$Message, [string[]]$Paths = @()) {
+    return @{ Status = $Status; Message = $Message; Paths = $Paths }
 }
 
-function Get-BaselinePath($Settings) {
-    return Get-RelativePath (Get-FullPath $Settings.BaselineFile)
+function Get-WrittenPaths($Documents) {
+    return @($Documents.Keys | Where-Object { [IO.File]::ReadAllText($Documents[$_].Path) -cne $Documents[$_].Original })
 }
 
-# La PR porta solo i file che il passo ha scritto: il resto del checkout e' piu' vecchio del ramo principale
-# e riporterebbe indietro cio' che altre pipeline vi hanno integrato nel frattempo.
-function Get-WrittenPaths($Settings, $Documents) {
-    $documents = @($Documents.Keys | Where-Object { [IO.File]::ReadAllText($Documents[$_].Path) -cne $Documents[$_].Original })
-    return @($documents) + (Get-BaselinePath $Settings)
-}
-
-function Complete-Update($Settings, $Result, $Origin, $Change, [string]$Head, $Documents) {
+function Complete-Update($Settings, $Result, $Origin, $Change, $Documents) {
     switch ($Result.Status) {
-        'unavailable' { return New-Outcome 'unavailable' "Modello non disponibile, la documentazione resta com'e' e la run successiva riprende da ${Head}: $($Result.Reason)" }
+        'unavailable' { return New-Outcome 'unavailable' "Modello non disponibile, la documentazione resta com'e' e la run successiva riprende lo stesso cambiamento: $($Result.Reason)" }
         'empty' {
-            Save-Baseline $Settings $Head
+            Save-DocumentedChange $Settings $Change 'unchanged' @()
             Save-Description $Settings (Format-Description "Nessun documento da cambiare. $($Result.Summary)".Trim() $Origin $Change)
-            return New-Outcome 'unchanged' 'Il cambiamento non chiede di cambiare la documentazione' $true (Get-BaselinePath $Settings)
+            Close-RejectionWorkItems $Settings 'il cambiamento non chiede di cambiare i documenti'
+            return New-Outcome 'unchanged' 'Il cambiamento non chiede di cambiare la documentazione'
         }
         'accepted' {
-            Save-Baseline $Settings $Head
+            $written = Get-WrittenPaths $Documents
+            Save-DocumentedChange $Settings $Change 'updated' $written
             Save-Description $Settings (Format-Description $Result.Summary $Origin $Change)
-            return New-Outcome 'updated' "Documentazione aggiornata: $($Result.Summary)" $true (Get-WrittenPaths $Settings $Documents)
+            Close-RejectionWorkItems $Settings $Result.Summary
+            return New-Outcome 'updated' "Documentazione aggiornata: $($Result.Summary)" $written
         }
         default {
             $id = New-RejectionWorkItem $Settings $Origin $Change $Result.Rejections
-            Save-Baseline $Settings $Head
+            Save-DocumentedChange $Settings $Change 'rejected' @()
             Save-Description $Settings (Format-Description "Aggiornamento respinto dalle verifiche a ogni stesura: work item $id." $Origin $Change)
-            return New-Outcome 'rejected' "Aggiornamento respinto a ogni stesura, la documentazione non cambia: work item $id ($($Result.Rejections -join '; '))" $true (Get-BaselinePath $Settings)
+            return New-Outcome 'rejected' "Aggiornamento respinto a ogni stesura, la documentazione non cambia: work item $id ($($Result.Rejections -join '; '))"
         }
     }
 }
 
+# Lo stesso cambiamento gia' documentato nel ramo di destinazione non si paga di nuovo: il testo torna com'era, e
+# un rifiuto resta il rifiuto che ha gia' il suo work item.
+function Resume-Update($Settings, $Recorded, $Origin, $Change) {
+    Restore-DocumentedText $Recorded
+    Save-DocumentedChange $Settings $Change $Recorded.Status $Recorded.Documents
+    Save-Description $Settings (Format-Description "Testo ripreso da $($Settings.TargetBranch): lo stesso cambiamento era gia' documentato (impronta $($Change.Fingerprint))." $Origin $Change)
+    if ($Recorded.Status -ne 'rejected') { Close-RejectionWorkItems $Settings 'testo ripreso per lo stesso cambiamento' }
+    return New-Outcome 'resumed' "Testo ripreso da $($Settings.TargetBranch) per lo stesso cambiamento, senza modello" $Recorded.Documents
+}
+
 function Invoke-DocumentationUpdate($Settings) {
-    $head = "$(Invoke-UpdateGit rev-parse HEAD)".Trim()
-    $baseline = Read-Baseline $Settings
-    if (-not $baseline) {
-        Save-Baseline $Settings $head
-        return New-Outcome 'baseline' "Punto di partenza registrato: $head" $true (Get-BaselinePath $Settings)
-    }
-    $change = Get-Change $Settings $baseline
-    if (-not $change.Commits) { return New-Outcome 'unchanged' 'Nessun cambiamento da documentare' }
+    $change = Get-Change $Settings
+    if (-not $change.Files) { return New-Outcome 'unchanged' "Nessun cambiamento da documentare rispetto a $($Settings.BaseBranch)" }
 
     $origin = Get-Origin $Settings
+    $recorded = Read-DocumentedChange $Settings
+    if ($recorded -and $recorded.Change -eq $change.Fingerprint) { return Resume-Update $Settings $recorded $origin $change }
     $client = New-LanguageModel $Settings.Provider $Settings.Endpoint $Settings.Model $Settings.ReasoningEffort -AccessToken $Settings.AccessToken -MaxTokens $Settings.MaxTokens -TimeoutSeconds $RequestTimeoutSeconds
     $decisions = Get-Decisions $Settings
     $documents = Get-Documents $Settings $change $decisions
     $result = Write-Update $Settings $client $change $origin $documents (Format-DecisionIndex $decisions)
-    return Complete-Update $Settings $result $origin $change $head $documents
+    return Complete-Update $Settings $result $origin $change $documents
 }

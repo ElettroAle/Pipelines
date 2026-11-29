@@ -75,7 +75,8 @@ function Get-AzureDevOpsRequests($Stub) {
 #     senza DevelopmentBranch la PR va nel ramo principale e porta i suoi WorkItems
 #   WorkItems: @{ <id> = @{ Type; Title; Description; Format } }
 #   Repositories: i repository sorgente senza integrazioni, con l'elenco delle PR vuoto
-function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hashtable]$WorkItems, [string[]]$Repositories = @(), [int]$NextWorkItem = 9001) {
+#   OpenWorkItems: i work item aperti che la query WIQL dei rifiuti trova, ognuno modificabile
+function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hashtable]$WorkItems, [string[]]$Repositories = @(), [int]$NextWorkItem = 9001, [int[]]$OpenWorkItems = @()) {
     $routes = @{ "GET /$Project/_apis/git/repositories" = @{ status = 200; body = @{ value = @() } } }
     foreach ($repository in $Repositories) { $routes["GET /$Project/_apis/git/repositories/$repository/pullrequests"] = @{ status = 200; body = @{ value = @() } } }
     foreach ($group in ($Integrations | Group-Object { $_.Repository })) {
@@ -112,5 +113,7 @@ function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hasht
         }
     }
     $routes["POST /$Project/_apis/wit/workitems/`$Bug"] = @{ status = 200; body = @{ id = $NextWorkItem } }
+    $routes["POST /$Project/_apis/wit/wiql"] = @{ status = 200; body = @{ workItems = @($OpenWorkItems | ForEach-Object { @{ id = $_ } }) } }
+    foreach ($id in $OpenWorkItems) { $routes["PATCH /$Project/_apis/wit/workitems/$id"] = @{ status = 200; body = @{ id = $id } } }
     return $routes
 }

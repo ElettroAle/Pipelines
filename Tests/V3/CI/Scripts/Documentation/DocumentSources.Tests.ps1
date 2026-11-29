@@ -1,29 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+
 #Requires -Modules Pester
 
 <#
 .SYNOPSIS
-    Test Pester per V3/CI/Scripts/Documentation/DocumentationDraft.ps1, Write-DraftSources.ps1,
-    Promote-Documentation.ps1 e Sync-DocumentationDraft.ps1
+    Test Pester per V3/CI/Scripts/Documentation/DocumentSources.ps1, Write-DocumentSources.ps1,
+    Promote-Documentation.ps1 e Test-DocumentSources.ps1
 
 .DESCRIPTION
     Ogni prova costruisce il repository del documento, con un bare repo come origin, il ramo principale e il ramo
-    di bozza, e un repository sorgente con il suo origin e i checkout delle run. L'API delle PR e' l'endpoint locale
-    di Azure Repos (../AzureRepos/Fixtures/AzureReposStub.ps1), che registra le richieste; i passi che scrivono la
-    documentazione sono un repository dei template con il suo origin e i checkout delle run; il completamento di una PR
-    si simula con il merge nel suo ramo di destinazione. Gli scenari del requisito girano gli script come in
-    pipeline, in un processo a parte; la wiki si pubblica con Publish-Arc42Wiki.ps1, che richiede Java 17, e
-    l'aggiornamento della documentazione usa il modello linguistico finto delle prove dei moduli.
+    di bozza, un repository sorgente con il suo origin e i checkout delle run, e il repository dei template con il
+    suo origin e i checkout delle run. La PR della run si apre con Publish-PullRequest.ps1 verso l'endpoint locale di
+    Azure Repos (../AzureRepos/Fixtures/AzureReposStub.ps1); il modello linguistico e' l'endpoint finto delle prove
+    dei moduli, che conta le richieste. Gli script girano come in pipeline, in un processo a parte.
 #>
 
 BeforeAll {
     . "$PSScriptRoot/../Common/Fixtures/Documentation/DocumentationFixture.ps1"
     . "$PSScriptRoot/../LanguageModel/Fixtures/ModelEndpointStub.ps1"
-    . "$PSScriptRoot/../../../../../V3/CI/Scripts/Documentation/DocumentationUpdate.ps1"
-    . "$PSScriptRoot/../../../../../V3/CI/Scripts/Documentation/DocumentationDraft.ps1"
+    . "$PSScriptRoot/../../../../../V3/CI/Scripts/Documentation/DocumentSources.ps1"
     $Scripts = Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Scripts"
     $Templates = Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Common/Steps"
 
-    $script:StubState = Join-Path ([IO.Path]::GetTempPath()) "pester-draft-pr-$(New-Guid)"
+    $script:StubState = Join-Path ([IO.Path]::GetTempPath()) "pester-document-pr-$(New-Guid)"
     New-Item -ItemType Directory -Path $StubState | Out-Null
     $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
@@ -37,14 +36,17 @@ BeforeAll {
     $script:Workspaces = [Collections.Generic.List[string]]::new()
     $script:Source = 'Negozio.Notifier'
     $script:TemplatesRepository = 'Pipelines'
+    $script:Generated = 'docs/architecture/c4/generated'
+    $script:NotifierModel = "$Generated/containers/negozio-notifier.dsl"
+    $script:WorkerModel = "$Generated/containers/negozio-worker.dsl"
+    $script:Page = 'docs/architecture/05_building_block_view.md'
 
-    function Reset-Stub([object[]]$Active = @()) {
+    function Reset-Stub {
         Get-ChildItem $StubState -File | Remove-Item -Force
-        if ($Active.Count) { [IO.File]::WriteAllText((Join-Path $StubState 'active.json'), (ConvertTo-Json @($Active) -Depth 6)) }
     }
 
     function Get-StubRequests {
-        return @(Get-ChildItem $StubState -Filter 'request-*.json' | Sort-Object { [int]($_.BaseName -replace '\D', '') } | ForEach-Object { Get-Content -Raw $_.FullName | ConvertFrom-Json })
+        return @(Get-ChildItem $StubState -Filter 'request-*.json' | ForEach-Object { Get-Content -Raw $_.FullName | ConvertFrom-Json })
     }
 
     function Invoke-Git([string]$Directory) {
@@ -54,19 +56,23 @@ BeforeAll {
     }
 
     function New-Workspace([string]$Name) {
-        $path = Join-Path ([IO.Path]::GetTempPath()) "pester-draft-$Name-$(New-Guid)"
+        $path = Join-Path ([IO.Path]::GetTempPath()) "pester-document-$Name-$(New-Guid)"
         New-Item -ItemType Directory -Path $path | Out-Null
         $Workspaces.Add($path)
         return $path
     }
 
-    function Save-Files([string]$Directory, [System.Collections.IDictionary]$Files, [string]$Message) {
+    function Write-Files([string]$Directory, [System.Collections.IDictionary]$Files) {
         foreach ($path in $Files.Keys) {
             $file = Join-Path $Directory $path
             if ($null -eq $Files[$path]) { Remove-Item -Force $file -ErrorAction SilentlyContinue; continue }
             New-Item -ItemType Directory -Force -Path (Split-Path $file) | Out-Null
             [IO.File]::WriteAllText($file, ($Files[$path] -replace "`r`n", "`n"))
         }
+    }
+
+    function Save-Files([string]$Directory, [System.Collections.IDictionary]$Files, [string]$Message) {
+        Write-Files $Directory $Files
         Invoke-Git $Directory add -A | Out-Null
         Invoke-Git $Directory commit -q --allow-empty -m $Message | Out-Null
     }
@@ -75,14 +81,6 @@ BeforeAll {
         git -c core.autocrlf=false clone -q -b $Branch $Origin $Directory 2>&1 | Out-Null
         Invoke-Git $Directory config core.autocrlf false | Out-Null
         return $Directory
-    }
-
-    # Simula il completamento di una PR: il merge del ramo di origine nel ramo di destinazione dell'origin.
-    function Complete-PullRequest([string]$Origin, [string]$Source, [string]$Target) {
-        $clone = New-Clone $Origin $Target (Join-Path (New-Workspace 'merge') 'repo')
-        Invoke-Git $clone fetch -q origin $Source | Out-Null
-        Invoke-Git $clone merge -q --no-ff --no-edit FETCH_HEAD | Out-Null
-        Invoke-Git $clone push -q origin "HEAD:refs/heads/$Target" | Out-Null
     }
 
     function Get-OriginFile([string]$Origin, [string]$Branch, [string]$Path) {
@@ -108,16 +106,19 @@ BeforeAll {
 
     function Get-PipelineEnvironment([hashtable]$Overrides = @{}) {
         $environment = @{
-            SYSTEM_COLLECTIONURI      = "$StubEndpoint/"
-            SYSTEM_TEAMPROJECT        = 'Progetto'
-            SYSTEM_ACCESSTOKEN        = ''
-            DRAFT_BRANCH              = 'staging'
-            TARGET_BRANCH             = 'main'
-            SOURCE_BRANCH             = ''
-            DRAFT_SOURCES_FILE        = ''
-            DRAFT_SOURCES_DIRECTORY   = ''
-            DRAFT_SOURCE_REPOSITORIES = ''
-            DRAFT_TEMPLATES_DIRECTORY = ''
+            SYSTEM_COLLECTIONURI         = "$StubEndpoint/"
+            SYSTEM_TEAMPROJECT           = 'Progetto'
+            SYSTEM_ACCESSTOKEN           = ''
+            GATE_MODE                    = ''
+            DRAFT_BRANCH                 = 'staging'
+            TARGET_BRANCH                = 'main'
+            SOURCE_BRANCH                = ''
+            DOCUMENT_SOURCES_FILE        = ''
+            DOCUMENT_SOURCES_DIRECTORY   = ''
+            DOCUMENT_SOURCE_REPOSITORIES = ''
+            DOCUMENT_TEMPLATES_DIRECTORY = ''
+            DOCUMENT_GENERATED_PATHS     = ''
+            DOCUMENT_PATHS               = ''
         }
         foreach ($name in $Overrides.Keys) { $environment[$name] = $Overrides[$name] }
         return $environment
@@ -125,13 +126,27 @@ BeforeAll {
 
     function Add-Notifier([System.Collections.IDictionary]$Docs) {
         Edit-Docs $Docs 'docs/architecture/c4/workspace.dsl' '            worker = container' "            notifier = container `"Notifier`" `"Notifiche push`" `"Functions`" `"Applicazione`"`n            worker = container"
-        Edit-Docs $Docs 'docs/architecture/c4/workspace.dsl' 'motore -> worker "accoda"' "motore -> worker `"accoda`"`n        motore -> notifier `"chiede le notifiche push`""
-        Edit-Docs $Docs 'docs/architecture/05_building_block_view.md' "L'API del Motore accoda i lavori lunghi al Worker." "L'API del Motore accoda i lavori lunghi al Worker.`n`nIl Notifier invia le notifiche push."
+        Edit-Docs $Docs $Page "L'API del Motore accoda i lavori lunghi al Worker." "L'API del Motore accoda i lavori lunghi al Worker.`n`nIl Notifier invia le notifiche push."
+        $Docs[$NotifierModel] = "notifier = container `"Notifier`" `"Notifiche push`"`n"
     }
 
-    # Il lavoro arriva in staging nel repository sorgente; la run della bozza ne registra l'albero nel ramo di bozza
-    # del documento, insieme alla pagina con il Notifier e all'albero dei passi che l'hanno scritta. Poi staging
-    # arriva in main, con o senza una correzione integrata direttamente in main, con o senza un cambiamento dei passi.
+    function New-MainDocs {
+        $docs = New-ValidDocs
+        $docs[$WorkerModel] = "worker = container `"Worker`" `"Lavori lunghi`"`n"
+        return $docs
+    }
+
+    function Write-Sources([string]$Directory, [string]$Branch, [string]$SourcesDirectory, [string]$TemplatesDirectory) {
+        return Invoke-Script "$Scripts/Documentation/Write-DocumentSources.ps1" $Directory (Get-PipelineEnvironment @{
+                TARGET_BRANCH = $Branch; SOURCE_BRANCH = $Branch; DOCUMENT_SOURCES_DIRECTORY = $SourcesDirectory; DOCUMENT_SOURCE_REPOSITORIES = $Source
+                DOCUMENT_TEMPLATES_DIRECTORY = $TemplatesDirectory
+            })
+    }
+
+    # Il lavoro arriva in staging nel repository sorgente; la run della bozza scrive nel ramo di bozza del documento la
+    # pagina e il modello con il Notifier e le sorgenti, con gli alberi dei repository e dei passi e le impronte dei
+    # file generati. Poi staging arriva in main, con o senza una correzione integrata direttamente in main, con o senza
+    # un cambiamento dei passi.
     function New-PromotionCase([switch]$WithCorrection, [switch]$WithTemplatesChange, [switch]$WithoutTemplatesRecord) {
         $root = New-Workspace 'case'
         $templatesOrigin = Join-Path $root "origins/$TemplatesRepository.git"
@@ -162,24 +177,21 @@ BeforeAll {
         Invoke-Git $root init -q -b main $docs | Out-Null
         Invoke-Git $docs config core.autocrlf false | Out-Null
         Invoke-Git $docs remote add origin $docsOrigin | Out-Null
-        Save-Files $docs (New-ValidDocs) 'base'
-        Save-Files $docs @{ '.documentation-baseline' = "$("$(Invoke-Git $docs rev-parse HEAD)".Trim())`n" } 'docs: documentation updated after the integration'
+        Save-Files $docs (New-MainDocs) 'base'
         Invoke-Git $docs push -q origin main | Out-Null
         Invoke-Git $docs checkout -q -b staging | Out-Null
-        $draft = New-ValidDocs
+        $draft = New-MainDocs
         Add-Notifier $draft
-        Save-Files $docs $draft 'docs: documentation updated after the integration in staging'
-        $written = Invoke-Script "$Scripts/Documentation/Write-DraftSources.ps1" $docs (Get-PipelineEnvironment @{
-                TARGET_BRANCH = 'staging'; SOURCE_BRANCH = 'staging'; DRAFT_SOURCES_DIRECTORY = $stagingSources; DRAFT_SOURCE_REPOSITORIES = $Source
-                DRAFT_TEMPLATES_DIRECTORY = $stagingTemplates
-            })
-        if ($written.ExitCode -ne 0) { throw "Write-DraftSources: $($written.Output)" }
+        $draft[$WorkerModel] = $null
+        Write-Files $docs $draft
+        $written = Write-Sources $docs 'staging' $stagingSources $stagingTemplates
+        if ($written.ExitCode -ne 0) { throw "Write-DocumentSources: $($written.Output)" }
         if ($WithoutTemplatesRecord) {
-            $file = Join-Path $docs '.draft-sources'
+            $file = Join-Path $docs '.document-sources'
             $record = Get-Content -Raw $file | ConvertFrom-Json
             [IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject ([ordered]@{ sources = @($record.sources) }) -Depth 5) + "`n")
         }
-        Save-Files $docs @{} 'docs: draft sources'
+        Save-Files $docs @{} 'docs: document of staging'
         Invoke-Git $docs push -q origin staging | Out-Null
 
         Invoke-Git $sourceWork checkout -q main | Out-Null
@@ -200,59 +212,63 @@ BeforeAll {
         }
     }
 
-    function Invoke-Promotion($Case) {
-        return Invoke-Script "$Scripts/Documentation/Promote-Documentation.ps1" $Case.DocsMain (Get-PipelineEnvironment @{
-                DRAFT_SOURCES_DIRECTORY = $Case.MainSources; DRAFT_TEMPLATES_DIRECTORY = $Case.MainTemplates
-            })
+    function Invoke-Promotion($Case, [hashtable]$Overrides = @{}) {
+        $environment = @{ DOCUMENT_SOURCES_DIRECTORY = $Case.MainSources; DOCUMENT_TEMPLATES_DIRECTORY = $Case.MainTemplates; DOCUMENT_PATHS = 'docs/architecture;docs/decisions' }
+        foreach ($name in $Overrides.Keys) { $environment[$name] = $Overrides[$name] }
+        return Invoke-Script "$Scripts/Documentation/Promote-Documentation.ps1" $Case.DocsMain (Get-PipelineEnvironment $environment)
     }
 
-    function Invoke-MainDocumentationUpdate($Case) {
-        Save-Files $Case.DocsMain ([ordered]@{
-                'docs/architecture/c4/generated/containers/negozio-notifier.dsl' = "notifier = container `"Notifier`" `"Notifiche push`"`n"
-            }) 'Merged PR 93: modello C4 scritto dai nuovi passi'
-        $rewritten = Get-SectionText "La piattaforma divide il lavoro fra applicazioni piccole. Il Notifier invia le notifiche push."
-        Reset-ModelEndpoint $Model @(New-Draft @(@{ path = 'docs/architecture/04_solution_strategy.md'; text = $rewritten; note = '' }))
-        $settings = Get-UpdateSettings
-        $settings.Endpoint = $Model.Endpoint
-        $settings.Model = 'scrittore'
-        $settings.AccessToken = 'token-di-prova'
-        $settings.Verifications = @('Documentation/Test-Documentation.ps1')
-        Push-Location $Case.DocsMain
-        try { return Invoke-DocumentationUpdate $settings }
-        finally { Pop-Location }
-    }
-
-    function Invoke-DraftWikiPublish($Case) {
-        $wiki = Join-Path $Case.Root 'wiki.git'
-        git init -q --bare -b wikiMaster $wiki
-        $seed = Join-Path $Case.Root 'wiki-seed'
-        Invoke-Git $Case.Root init -q -b wikiMaster $seed | Out-Null
-        Invoke-Git $seed remote add origin $wiki | Out-Null
-        Save-Files $seed @{ '.order' = "Release-notes`n"; 'Release-notes.md' = "[[_TOSP_]]`n" } 'Release notes'
-        Invoke-Git $seed push -q origin HEAD:refs/heads/wikiMaster | Out-Null
-        $checkout = New-Clone $wiki 'wikiMaster' (Join-Path $Case.Root 'wiki')
-        $official = New-Clone $Case.DocsOrigin 'main' (Join-Path $Case.Root 'wiki-docs-main')
-        $draft = New-Clone $Case.DocsOrigin 'staging' (Join-Path $Case.Root 'wiki-docs-staging')
-        $result = Invoke-Script "$Scripts/Arc42/Publish-Arc42Wiki.ps1" $official @{
-            WIKI_DIRECTORY = $checkout; SYSTEM_COLLECTIONURI = 'https://dev.azure.com/Org/'; SYSTEM_TEAMPROJECT = 'Progetto'
-            BUILD_REPOSITORY_NAME = 'Architettura.Repo'; BUILD_SOURCEVERSION = '0123456789abcdef'; SYSTEM_ACCESSTOKEN = ''; DOCUMENT_LANGUAGE = ''
-            DRAFT_DOCS_DIRECTORY = "$draft/docs/architecture"; DRAFT_DECISIONS_DIRECTORY = "$draft/docs/decisions"; DRAFT_BRANCH = 'staging'
+    function Invoke-RunPullRequest([string]$Directory, [string]$Target, [string]$Branch) {
+        return Invoke-Script "$Scripts/AzureRepos/Publish-PullRequest.ps1" $Directory @{
+            PULL_REQUEST_PATHS = 'docs/architecture;docs/decisions;.document-sources'; PULL_REQUEST_BRANCH = $Branch; PULL_REQUEST_TARGET = $Target
+            PULL_REQUEST_TITLE = "docs: document of $Target"; PULL_REQUEST_DESCRIPTION = ''; PULL_REQUEST_DESCRIPTION_FILE = ''; PULL_REQUEST_ORIGIN_DIRECTORY = ''
+            PULL_REQUEST_ORIGIN_LABEL = ''; PULL_REQUEST_MERGE_STRATEGY = ''; PULL_REQUEST_AUTO_COMPLETE = ''; PULL_REQUEST_DELETE_SOURCE_BRANCH = ''; PULL_REQUEST_DRAFT = ''
+            SYSTEM_COLLECTIONURI = "$StubEndpoint/"; SYSTEM_TEAMPROJECT = 'Progetto'; SYSTEM_ACCESSTOKEN = ''; BUILD_REQUESTEDFOR = ''; BUILD_REQUESTEDFOREMAIL = ''
         }
-        $files = @(git -C $wiki -c core.quotepath=false ls-tree -r --name-only wikiMaster)
-        return [pscustomobject]@{ Result = $result; Files = $files }
-    }
-
-    function New-Draft([object[]]$Documents) {
-        $content = @{ summary = 'Documentato il Notifier e la correzione.'; documents = @($Documents) } | ConvertTo-Json -Depth 10 -Compress
-        return New-ModelResponse 200 @{ choices = @(@{ message = @{ role = 'assistant'; content = $content } }); usage = @{ prompt_tokens = 10; completion_tokens = 5 } }
-    }
-
-    function Get-SectionText([string]$Body) {
-        return New-Section 'Strategia della soluzione' 'come è divisa la piattaforma?' $Body
     }
 
     function Get-SkipCondition([string]$Template) {
         return [IO.File]::ReadAllText((Join-Path $Templates $Template)).Contains("ne(variables['documentationPromoted'], 'True')")
+    }
+
+    function Write-GeneratedRecord([string]$Directory) {
+        Push-Location $Directory
+        try {
+            $record = [ordered]@{
+                sources   = @()
+                templates = [ordered]@{ repository = $TemplatesRepository; commit = '0' * 40; tree = '0' * 40 }
+                generated = Get-GeneratedFingerprints @{ GeneratedPaths = @($Generated) }
+            }
+            [IO.File]::WriteAllText((Join-Path $Directory '.document-sources'), (ConvertTo-Json -InputObject $record -Depth 5) + "`n")
+        }
+        finally { Pop-Location }
+    }
+
+    # Una PR della run del documento: main con il modello generato scritto dalla run e il file delle sorgenti.
+    function New-DocumentPullRequest {
+        $root = New-Workspace 'gate'
+        $origin = Join-Path $root 'Architettura.Repo.git'
+        git init -q --bare -b main $origin
+        $work = Join-Path $root 'run'
+        Invoke-Git $root init -q -b main $work | Out-Null
+        Invoke-Git $work config core.autocrlf false | Out-Null
+        Invoke-Git $work remote add origin $origin | Out-Null
+        Save-Files $work (New-MainDocs) 'base'
+        Invoke-Git $work push -q origin main | Out-Null
+        Invoke-Git $work fetch -q origin | Out-Null
+        Invoke-Git $work checkout -q -b document/run | Out-Null
+        $docs = New-MainDocs
+        Add-Notifier $docs
+        Write-Files $work $docs
+        Write-GeneratedRecord $work
+        Save-Files $work @{} 'docs: document of main'
+        return $work
+    }
+
+    function Invoke-Gate([string]$Directory, [hashtable]$Overrides = @{}) {
+        $environment = @{ TARGET_BRANCH = 'main' }
+        foreach ($name in $Overrides.Keys) { $environment[$name] = $Overrides[$name] }
+        return Invoke-Script "$Scripts/Documentation/Test-DocumentSources.ps1" $Directory (Get-PipelineEnvironment $environment)
     }
 }
 
@@ -266,341 +282,309 @@ AfterAll {
 }
 
 
-# Gli scenari del requisito 2124 «Il lavoro arrivato in staging si legge nella wiki come bozza delle pagine che
-# cambia» che riguardano la promozione della bozza, con il testo dei criteri di accettazione: un It per ogni Allora
-# e ogni E.
-Describe "Funzionalità: Bozza della documentazione per il lavoro arrivato in staging" {
+# Gli scenari del requisito «Un documento, una run, una PR» sulla promozione della bozza e sul controllo di qualita'
+# del documento, con il testo dei criteri di accettazione: un It per ogni Allora e ogni E.
+Describe 'Funzionalità: Un documento, una run, una PR' {
 
-    Context "Scenario: il lavoro di staging arriva in main così com'è" {
+    Context 'Scenario: Main riceve esattamente il lavoro di staging' {
         BeforeAll {
             Reset-Stub
+            Reset-ModelEndpoint $Model @()
             $case = New-PromotionCase
             $promotion = Invoke-Promotion $case
+            $sources = Write-Sources $case.DocsMain 'main' $case.MainSources $case.MainTemplates
+            $pullRequest = Invoke-RunPullRequest $case.DocsMain 'main' 'document/main'
             $requests = @(Get-StubRequests)
         }
 
-        It 'Allora "5. Building Block View" ha il testo di "5. Building Block View (bozza)" senza una nuova stesura del modello' {
+        It 'Allora la PR verso main porta il documento della bozza' {
             $promotion.ExitCode | Should -Be 0 -Because $promotion.Output
             $promotion.Output | Should -Match ([regex]::Escape('##vso[task.setvariable variable=documentationPromoted]True'))
-            $create = @($requests | Where-Object method -EQ 'POST')
-            $create.Count | Should -Be 1
-            $create[0].url | Should -Be '/Progetto/_apis/git/repositories/Architettura.Repo/pullrequests?api-version=7.1'
-            $create[0].body.sourceRefName | Should -Be 'refs/heads/staging'
-            $create[0].body.targetRefName | Should -Be 'refs/heads/main'
-            $completion = @($requests | Where-Object method -EQ 'PATCH')[0].body
-            $completion.autoCompleteSetBy.id | Should -Be 'build-identity'
-            $completion.completionOptions.deleteSourceBranch | Should -BeFalse
-            $completion.completionOptions.mergeStrategy | Should -Be 'noFastForward'
-            foreach ($template in 'c4-read.yaml', 'c4-generate.yaml', 'c4-describe.yaml', 'adr-register.yaml', 'documentation-update.yaml') {
+            $sources.ExitCode | Should -Be 0 -Because $sources.Output
+            $pullRequest.ExitCode | Should -Be 0 -Because $pullRequest.Output
+            @($requests | Where-Object method -EQ 'POST').Count | Should -Be 1 -Because 'la run apre una sola PR'
+            foreach ($path in $Page, $NotifierModel, 'docs/architecture/c4/workspace.dsl') {
+                Get-OriginFile $case.DocsOrigin 'document/main' $path | Should -Be (Get-OriginFile $case.DocsOrigin 'staging' $path) -Because $path
+            }
+            Get-OriginFile $case.DocsOrigin 'document/main' $Page | Should -Match 'Il Notifier invia le notifiche push'
+            Get-OriginFile $case.DocsOrigin 'document/main' $WorkerModel | Should -BeNullOrEmpty -Because 'un file tolto dalla bozza non resta nella PR'
+        }
+
+        It 'E nessuna stesura del modello linguistico viene pagata' {
+            foreach ($template in 'c4-describe.yaml', 'adr-register.yaml', 'documentation-update.yaml', 'documentation-style.yaml', 'flows-verify.yaml') {
                 Get-SkipCondition $template | Should -BeTrue -Because "$template non scrive una nuova stesura dopo la promozione"
             }
-
-            Complete-PullRequest $case.DocsOrigin 'staging' 'main'
-            $page = 'docs/architecture/05_building_block_view.md'
-            Get-OriginFile $case.DocsOrigin 'main' $page | Should -Be (Get-OriginFile $case.DocsOrigin 'staging' $page)
-            Get-OriginFile $case.DocsOrigin 'main' $page | Should -Match 'Il Notifier invia le notifiche push'
-        }
-
-        It 'E la wiki non ha più la pagina "5. Building Block View (bozza)"' {
-            Reset-Stub
-            $sync = Invoke-Script "$Scripts/Documentation/Sync-DocumentationDraft.ps1" $case.DocsMain (Get-PipelineEnvironment)
-            $sync.ExitCode | Should -Be 0 -Because $sync.Output
-            $create = @(Get-StubRequests | Where-Object method -EQ 'POST')
-            $create.Count | Should -Be 1
-            $create[0].body.sourceRefName | Should -Be 'refs/heads/main'
-            $create[0].body.targetRefName | Should -Be 'refs/heads/staging'
-            Complete-PullRequest $case.DocsOrigin 'main' 'staging'
-
-            $published = Invoke-DraftWikiPublish $case
-            $published.Result.ExitCode | Should -Be 0 -Because $published.Result.Output
-            $published.Files | Should -Contain 'Architettura/5.-Building-Block-View.md'
-            @($published.Files | Where-Object { $_ -match '\(bozza\)' }) | Should -BeNullOrEmpty
+            Get-ModelEndpointRequests $Model | Should -BeNullOrEmpty
         }
     }
 
-    Context "Scenario: main riceve anche lavoro che staging non conteneva" {
+    Context 'Scenario: Un cambio dei template non respinge le PR aperte' {
         BeforeAll {
-            Reset-Stub
-            $case = New-PromotionCase -WithCorrection
-            $promotion = Invoke-Promotion $case
-            $requests = @(Get-StubRequests)
-
-            Save-Files $case.DocsMain ([ordered]@{
-                    'docs/architecture/c4/generated/containers/negozio-notifier.dsl' = "notifier = container `"Notifier`" `"Notifiche push`"`n// correzione dei lavori doppi del Motore`n"
-                }) 'Merged PR 92: modello C4 con il Notifier e la correzione del Motore'
-            $rewritten = Get-SectionText "La piattaforma divide il lavoro fra applicazioni piccole. Il Notifier invia le notifiche push.`n`nLa correzione del Motore ferma i lavori doppi."
-            Reset-ModelEndpoint $Model @(New-Draft @(@{ path = 'docs/architecture/04_solution_strategy.md'; text = $rewritten; note = '' }))
-            $settings = Get-UpdateSettings
-            $settings.Endpoint = $Model.Endpoint
-            $settings.Model = 'scrittore'
-            $settings.AccessToken = 'token-di-prova'
-            $settings.Verifications = @('Documentation/Test-Documentation.ps1')
-            Push-Location $case.DocsMain
-            try { $update = Invoke-DocumentationUpdate $settings }
-            finally { Pop-Location }
-            $modelRequests = @(Get-ModelEndpointRequests $Model)
+            Reset-ModelEndpoint $Model @()
+            $pullRequest = New-DocumentPullRequest
+            $changed = New-PromotionCase -WithTemplatesChange
+            $gate = Invoke-Gate $pullRequest
+            $verify = [IO.File]::ReadAllText((Join-Path $Templates 'document-sources-verify.yaml'))
+            $gateScripts = [IO.File]::ReadAllText("$Scripts/Documentation/Test-DocumentSources.ps1") + [IO.File]::ReadAllText("$Scripts/Documentation/DocumentSources.ps1")
         }
 
-        It 'Allora il documento ufficiale si aggiorna con una nuova stesura che contiene il container "Notifier" e la correzione' {
-            $promotion.ExitCode | Should -Be 0 -Because $promotion.Output
-            $promotion.Output | Should -Not -Match 'documentationPromoted'
-            $promotion.Output | Should -Match "$Source arriva in main con un albero diverso da quello della bozza"
-            @($requests | Where-Object method -EQ 'POST') | Should -BeNullOrEmpty
+        It "Allora il gate verifica l'impronta della PR e i controlli deterministici senza rigenerare e senza modello linguistico" {
+            "$(Invoke-Git $changed.MainTemplates rev-parse 'HEAD^{tree}')".Trim() | Should -Not -Be "$(Invoke-Git $changed.StagingTemplates rev-parse 'HEAD^{tree}')".Trim()
+            $gate.Output | Should -Match 'File generati uguali alle impronte di \.document-sources'
+            $verify | Should -Not -Match 'c4-model|c4-generate|c4-read|Export-C4CodeModel|serviceConnection|anthropic|endpoint'
+            $gateScripts | Should -Not -Match 'LanguageModel|Export-C4CodeModel|Invoke-RestMethod'
+            Get-ModelEndpointRequests $Model | Should -BeNullOrEmpty
+            Invoke-Git $pullRequest status --porcelain | Should -BeNullOrEmpty -Because 'il gate non riscrive nulla'
+        }
 
-            $update.Status | Should -Be 'updated'
-            $modelRequests.Count | Should -Be 1
-            (($modelRequests[0].Body.messages | Where-Object role -EQ 'user').content) | Should -Match 'Notifier[\s\S]*correzione dei lavori doppi'
-            $section = [IO.File]::ReadAllText((Join-Path $case.DocsMain 'docs/architecture/04_solution_strategy.md'))
-            $section | Should -Match 'Il Notifier invia le notifiche push'
-            $section | Should -Match 'La correzione del Motore ferma i lavori doppi'
+        It 'E il gate è verde' {
+            $gate.ExitCode | Should -Be 0 -Because $gate.Output
+        }
+    }
+
+    Context 'Scenario: Un file generato modificato a mano' {
+        BeforeAll {
+            $pullRequest = New-DocumentPullRequest
+            Save-Files $pullRequest @{ $NotifierModel = "notifier = container `"Notifier`" `"Notifiche push e SMS`"`n" } 'docs: notifier a mano'
+            $gate = Invoke-Gate $pullRequest
+        }
+
+        It 'Allora il gate è rosso e nomina il file' {
+            $gate.ExitCode | Should -Be 1
+            $gate.Output | Should -Match ('type=error\].*file generato diverso dalla sua impronta in \.document-sources: ' + [regex]::Escape($NotifierModel))
         }
     }
 }
 
-
-# Il comportamento atteso del Bug 2218 «La rigenerazione della documentazione si blocca dopo ogni modifica dei
-# passi», con un It per ogni Allora e ogni E.
-Describe "Funzionalità: La promozione non blocca più la rigenerazione" {
-
-    Context "Scenario: una bozza scritta da passi diversi" {
-        BeforeAll {
-            Reset-Stub
-            $case = New-PromotionCase -WithTemplatesChange
-            $promotion = Invoke-Promotion $case
-            $requests = @(Get-StubRequests)
-            $update = Invoke-MainDocumentationUpdate $case
-            $modelRequests = @(Get-ModelEndpointRequests $Model)
-        }
-
-        It 'Allora la bozza non si promuove' {
-            $promotion.ExitCode | Should -Be 0 -Because $promotion.Output
-            $promotion.Output | Should -Not -Match 'documentationPromoted'
-            $promotion.Output | Should -Match "$TemplatesRepository, i passi che scrivono la documentazione, arriva con un albero diverso da quello della bozza"
-            @($requests | Where-Object method -EQ 'POST') | Should -BeNullOrEmpty
-        }
-
-        It 'E il ramo principale si rigenera' {
-            $update.Status | Should -Be 'updated'
-            $modelRequests.Count | Should -Be 1
-            [IO.File]::ReadAllText((Join-Path $case.DocsMain 'docs/architecture/04_solution_strategy.md')) | Should -Match 'Il Notifier invia le notifiche push'
-        }
-    }
-
-    Context "Scenario: una bozza scritta con gli stessi passi" {
-        BeforeAll {
-            Reset-Stub
-            $case = New-PromotionCase
-            $promotion = Invoke-Promotion $case
-            $create = @(Get-StubRequests | Where-Object method -EQ 'POST')
-        }
-
-        It 'Allora la bozza si promuove' {
-            $promotion.ExitCode | Should -Be 0 -Because $promotion.Output
-            $promotion.Output | Should -Match ([regex]::Escape('##vso[task.setvariable variable=documentationPromoted]True'))
-            $create.Count | Should -Be 1
-        }
-
-        It 'E la PR di promozione nomina anche i passi che hanno scritto la bozza' {
-            $tree = "$(Invoke-Git $case.MainTemplates rev-parse 'HEAD^{tree}')".Trim()
-            $create[0].body.description | Should -Match "- $TemplatesRepository \(passi della documentazione\): [0-9a-f]{8}, albero $tree"
-            $create[0].body.description | Should -Match "- ${Source}: staging @ [0-9a-f]{8}, albero "
-        }
-    }
-}
-
-
-Describe 'Impostazioni della bozza dalle variabili della pipeline' {
-    It 'Senza variabili la bozza e'' staging, la destinazione main e il ramo sorgente quello di destinazione' {
-        $environment = Get-PipelineEnvironment @{ SYSTEM_COLLECTIONURI = ''; SYSTEM_TEAMPROJECT = ''; DRAFT_BRANCH = ''; TARGET_BRANCH = '' }
-        $previous = @{}
-        foreach ($name in $environment.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $environment[$name]) }
-        try { $settings = Get-DraftSettings }
-        finally { foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) } }
-        $settings.DraftBranch | Should -Be 'staging'
-        $settings.TargetBranch | Should -Be 'main'
-        $settings.SourceBranch | Should -Be 'main'
-        $settings.SourcesFile | Should -Be '.draft-sources'
-        $settings.Repositories | Should -BeNullOrEmpty
-        $settings.TemplatesDirectory | Should -BeNullOrEmpty
-    }
-
-    It 'I rami arrivano senza refs/heads, una macro vale il default e i repository sono separati da punto e virgola' {
-        $environment = @{ DRAFT_BRANCH = 'refs/heads/bozza'; TARGET_BRANCH = '$(targetBranch)'; SOURCE_BRANCH = 'refs/heads/staging'; DRAFT_SOURCE_REPOSITORIES = ' A ; B ;'; DRAFT_TEMPLATES_DIRECTORY = '/ws/pipeline-templates' }
-        $previous = @{}
-        foreach ($name in $environment.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $environment[$name]) }
-        try { $settings = Get-DraftSettings }
-        finally { foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) } }
-        $settings.DraftBranch | Should -Be 'bozza'
-        $settings.TargetBranch | Should -Be 'main'
-        $settings.SourceBranch | Should -Be 'staging'
-        $settings.Repositories | Should -Be @('A', 'B')
-        $settings.TemplatesDirectory | Should -Be '/ws/pipeline-templates'
-    }
-}
-
-Describe 'Sorgenti della bozza (ADR-2125)' {
+Describe 'Sorgenti del documento (ADR-2232)' {
     BeforeAll {
         $case = New-PromotionCase
-        $written = Get-OriginFile $case.DocsOrigin 'staging' '.draft-sources' | ConvertFrom-Json
-        $record = $written.sources
+        $written = Get-OriginFile $case.DocsOrigin 'staging' '.document-sources' | ConvertFrom-Json -AsHashtable
     }
 
-    It 'La run sul ramo di bozza registra il ramo letto, il commit e il suo albero git' {
+    It 'La run registra il ramo letto, il commit e l''albero git di ogni repository sorgente' {
         $case.Written.ExitCode | Should -Be 0 -Because $case.Written.Output
         $checkout = Join-Path $case.StagingSources $Source
-        $record.Count | Should -Be 1
-        $record[0].repository | Should -Be $Source
-        $record[0].branch | Should -Be 'staging'
-        $record[0].commit | Should -Be "$(Invoke-Git $checkout rev-parse HEAD)".Trim()
-        $record[0].tree | Should -Be "$(Invoke-Git $checkout rev-parse 'HEAD^{tree}')".Trim()
+        $written.sources.Count | Should -Be 1
+        $written.sources[0].repository | Should -Be $Source
+        $written.sources[0].branch | Should -Be 'staging'
+        $written.sources[0].commit | Should -Be "$(Invoke-Git $checkout rev-parse HEAD)".Trim()
+        $written.sources[0].tree | Should -Be "$(Invoke-Git $checkout rev-parse 'HEAD^{tree}')".Trim()
     }
 
-    It 'La run sul ramo di bozza registra anche il repository, il commit e l''albero git dei passi che la scrivono' {
+    It 'La run registra il repository, il commit e l''albero git dei passi che la scrivono' {
         $written.templates.repository | Should -Be $TemplatesRepository
-        $written.templates.commit | Should -Be "$(Invoke-Git $case.StagingTemplates rev-parse HEAD)".Trim()
         $written.templates.tree | Should -Be "$(Invoke-Git $case.StagingTemplates rev-parse 'HEAD^{tree}')".Trim()
         $case.Written.Output | Should -Match "$TemplatesRepository \(passi della documentazione\): [0-9a-f]{40}, albero [0-9a-f]{40}"
     }
 
-    It 'Un repository senza il ramo sorgente della bozza si legge su main' {
+    It '.document-sources porta l''impronta SHA-256 di ogni file generato, e solo dei file generati' {
+        @($written.generated.Keys) | Should -Be @($NotifierModel)
+        $expected = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("notifier = container `"Notifier`" `"Notifiche push`"`n"))).ToLowerInvariant()
+        $written.generated[$NotifierModel] | Should -Be $expected
+        $case.Written.Output | Should -Match 'File generati registrati: 1'
+    }
+
+    It 'Gli a capo non cambiano l''impronta' {
+        Get-ContentFingerprint ([Text.Encoding]::UTF8.GetBytes("a`r`nb`r`n")) | Should -Be (Get-ContentFingerprint ([Text.Encoding]::UTF8.GetBytes("a`nb`n")))
+        Get-ContentFingerprint ([Text.Encoding]::UTF8.GetBytes("a`rb")) | Should -Not -Be (Get-ContentFingerprint ([Text.Encoding]::UTF8.GetBytes('ab')))
+    }
+
+    It 'Anche la run del ramo principale scrive le sorgenti, con i file generati che esistono' {
+        $directory = New-Workspace 'docs'
+        Write-Files $directory @{ $WorkerModel = "worker`n" }
+        Push-Location $directory
+        try { $sources = Write-DocumentSources @{ SourceBranch = 'main'; SourcesFile = '.document-sources'; SourcesDirectory = $case.MainSources; Repositories = @($Source); TemplatesDirectory = $case.MainTemplates; GeneratedPaths = @($Generated, 'assente.dsl', $WorkerModel) } }
+        finally { Pop-Location }
+        $sources.sources[0].branch | Should -Be 'main'
+        @((Get-Content -Raw (Join-Path $directory '.document-sources') | ConvertFrom-Json -AsHashtable).generated.Keys) | Should -Be @($WorkerModel)
+    }
+
+    It 'Un repository senza il ramo sorgente della run si legge su main' {
         $directory = New-Workspace 'docs'
         Push-Location $directory
-        try { $sources = @((Write-DraftSources @{ TargetBranch = 'staging'; SourceBranch = 'dev'; SourcesFile = 'out/.draft-sources'; SourcesDirectory = $case.MainSources; Repositories = @($Source); TemplatesDirectory = $case.MainTemplates }).sources) }
+        try { $sources = Write-DocumentSources @{ SourceBranch = 'dev'; SourcesFile = 'out/.document-sources'; SourcesDirectory = $case.MainSources; Repositories = @($Source); TemplatesDirectory = $case.MainTemplates; GeneratedPaths = @($Generated) } }
         finally { Pop-Location }
-        $sources[0].branch | Should -Be 'main'
-        (Get-Content -Raw (Join-Path $directory 'out/.draft-sources') | ConvertFrom-Json).sources[0].branch | Should -Be 'main'
+        $sources.sources[0].branch | Should -Be 'main'
+        Test-Path (Join-Path $directory 'out/.document-sources') | Should -BeTrue
     }
 
-    It 'Una run sul ramo principale non scrive nulla' {
-        $directory = New-Workspace 'docs'
-        Push-Location $directory
-        try { Write-DraftSources @{ TargetBranch = 'main'; SourcesFile = '.draft-sources'; Repositories = @($Source) } | Should -BeNullOrEmpty }
-        finally { Pop-Location }
-        Test-Path (Join-Path $directory '.draft-sources') | Should -BeFalse
+    It 'Senza repository sorgente, checkout o template la scrittura si ferma nominando la causa' {
+        { Write-DocumentSources @{ Repositories = @() } } | Should -Throw '*DOCUMENT_SOURCE_REPOSITORIES*'
+        { Write-DocumentSources @{ SourcesDirectory = ''; Repositories = @($Source) } } | Should -Throw '*DOCUMENT_SOURCES_DIRECTORY*'
+        { Write-DocumentSources @{ SourcesDirectory = $case.Root; Repositories = @('Assente') } } | Should -Throw '*checkout di Assente assente*'
+        { Write-DocumentSources @{ SourcesDirectory = $case.MainSources; Repositories = @($Source); SourceBranch = 'main'; TemplatesDirectory = '' } } | Should -Throw '*DOCUMENT_TEMPLATES_DIRECTORY*'
+        { Write-DocumentSources @{ SourcesDirectory = $case.MainSources; Repositories = @($Source); SourceBranch = 'main'; TemplatesDirectory = (Join-Path $case.Root 'assente') } } | Should -Throw '*checkout dei passi della documentazione assente*'
     }
 
-    It 'Senza repository, senza cartella dei checkout o senza un checkout il passo fallisce nominando cio'' che manca' {
-        { Write-DraftSources @{ TargetBranch = 'staging'; Repositories = @() } } | Should -Throw '*DRAFT_SOURCE_REPOSITORIES*'
-        { Write-DraftSources @{ TargetBranch = 'staging'; SourcesDirectory = ''; Repositories = @($Source) } } | Should -Throw '*DRAFT_SOURCES_DIRECTORY*'
-        { Write-DraftSources @{ TargetBranch = 'staging'; SourcesDirectory = $case.Root; Repositories = @('Assente') } } | Should -Throw '*checkout di Assente assente*'
-    }
-
-    It 'Senza il checkout dei passi il passo fallisce nominando cio'' che manca' {
-        { Write-DraftSources @{ TargetBranch = 'staging'; SourcesDirectory = $case.MainSources; Repositories = @($Source); TemplatesDirectory = '' } } | Should -Throw '*DRAFT_TEMPLATES_DIRECTORY*'
-        { Write-DraftSources @{ TargetBranch = 'staging'; SourcesDirectory = $case.MainSources; Repositories = @($Source); TemplatesDirectory = (Join-Path $case.Root 'assente') } } | Should -Throw '*checkout dei passi della documentazione assente*'
-    }
-
-    It 'Come passo della pipeline fallisce con un errore e, sul ramo principale, chiude senza scrivere' {
-        $failed = Invoke-Script "$Scripts/Documentation/Write-DraftSources.ps1" (New-Workspace 'docs') (Get-PipelineEnvironment @{ TARGET_BRANCH = 'staging' })
+    It 'Write-DocumentSources.ps1 fallisce con una configurazione sbagliata' {
+        $failed = Invoke-Script "$Scripts/Documentation/Write-DocumentSources.ps1" (New-Workspace 'docs') (Get-PipelineEnvironment)
         $failed.ExitCode | Should -Be 1
-        Get-Issues $failed.Output | Should -Match 'sorgenti della bozza: DRAFT_SOURCE_REPOSITORIES'
-        $skipped = Invoke-Script "$Scripts/Documentation/Write-DraftSources.ps1" (New-Workspace 'docs') (Get-PipelineEnvironment)
-        $skipped.ExitCode | Should -Be 0
-        $skipped.Output | Should -Match 'nessuna bozza da registrare'
+        $failed.Output | Should -Match 'type=error\]sorgenti del documento: DOCUMENT_SOURCE_REPOSITORIES'
+    }
+
+    It 'Le impostazioni arrivano senza refs/heads, una macro vale il default e le liste sono separate da punto e virgola' {
+        $environment = Get-PipelineEnvironment @{ DRAFT_BRANCH = 'refs/heads/bozza'; TARGET_BRANCH = '$(targetBranch)'; SOURCE_BRANCH = 'refs/heads/staging'; DOCUMENT_SOURCE_REPOSITORIES = ' A ; B ;'; DOCUMENT_GENERATED_PATHS = 'docs\modello\ ; altro'; DOCUMENT_PATHS = '$(paths)' }
+        $previous = @{}
+        foreach ($name in $environment.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $environment[$name]) }
+        try { $settings = Get-DocumentSourcesSettings }
+        finally { foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) } }
+        $settings.DraftBranch | Should -Be 'bozza'
+        $settings.TargetBranch | Should -Be 'main'
+        $settings.SourceBranch | Should -Be 'staging'
+        $settings.SourcesFile | Should -Be '.document-sources'
+        $settings.Repositories | Should -Be @('A', 'B')
+        $settings.GeneratedPaths | Should -Be @('docs/modello', 'altro')
+        $settings.DocumentPaths | Should -Be @('docs/architecture', 'docs/decisions')
     }
 }
 
-Describe 'Promozione della bozza (ADR-2127)' {
-    BeforeAll {
+Describe 'Promozione della bozza nel checkout (ADR-2232)' {
+    It 'Con sorgenti e passi uguali la bozza entra nel checkout senza aprire PR' {
+        Reset-Stub
         $case = New-PromotionCase
-        function Invoke-PromotionIn([string]$Directory, [hashtable]$Overrides = @{}) {
-            $settings = @{ DraftBranch = 'staging'; TargetBranch = 'main'; SourcesFile = '.draft-sources'; SourcesDirectory = $case.MainSources; TemplatesDirectory = $case.MainTemplates }
-            foreach ($name in $Overrides.Keys) { $settings[$name] = $Overrides[$name] }
-            $previous = @{ SYSTEM_COLLECTIONURI = $env:SYSTEM_COLLECTIONURI; SYSTEM_TEAMPROJECT = $env:SYSTEM_TEAMPROJECT }
-            $env:SYSTEM_COLLECTIONURI = "$StubEndpoint/"
-            $env:SYSTEM_TEAMPROJECT = 'Progetto'
-            Push-Location $Directory
-            try { return Invoke-DocumentationPromotion $settings }
-            finally {
-                Pop-Location
-                foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
-            }
+        $promotion = Invoke-Promotion $case
+        $promotion.ExitCode | Should -Be 0 -Because $promotion.Output
+        $promotion.Output | Should -Match 'Documento della bozza di staging copiato nel checkout \(docs/architecture, docs/decisions\)'
+        Get-StubRequests | Should -BeNullOrEmpty
+        [IO.File]::ReadAllText((Join-Path $case.DocsMain $Page)) | Should -Match 'Il Notifier invia le notifiche push'
+        Test-Path (Join-Path $case.DocsMain $WorkerModel) | Should -BeFalse
+        Invoke-Git $case.DocsMain diff --cached --name-only | Should -BeNullOrEmpty -Because 'la promozione non tocca l''indice del checkout'
+        "$(Invoke-Git $case.DocsMain branch --show-current)".Trim() | Should -Be 'main'
+    }
+
+    It 'Main con lavoro che staging non conteneva non promuove e lascia il checkout com''era' {
+        $case = New-PromotionCase -WithCorrection
+        $promotion = Invoke-Promotion $case
+        $promotion.ExitCode | Should -Be 0
+        $promotion.Output | Should -Not -Match 'documentationPromoted'
+        $promotion.Output | Should -Match "$Source arriva in main con un albero diverso da quello della bozza"
+        Invoke-Git $case.DocsMain status --porcelain | Should -BeNullOrEmpty
+    }
+
+    It 'Una bozza scritta da passi diversi non si promuove' {
+        $case = New-PromotionCase -WithTemplatesChange
+        (Invoke-Promotion $case).Output | Should -Match "$TemplatesRepository, i passi che scrivono la documentazione, arriva con un albero diverso da quello della bozza"
+    }
+
+    It 'Una bozza registrata senza i passi non si promuove' {
+        $case = New-PromotionCase -WithoutTemplatesRecord
+        (Invoke-Promotion $case).Output | Should -Match '\.document-sources del ramo staging non registra i passi che hanno scritto la bozza'
+    }
+
+    It 'Senza ramo di bozza, senza file o senza checkout la run riscrive il documento' {
+        $case = New-PromotionCase
+        (Invoke-Promotion $case @{ DRAFT_BRANCH = 'assente' }).Output | Should -Match 'nessun \.document-sources nel ramo assente'
+        (Invoke-Promotion $case @{ DOCUMENT_SOURCES_FILE = 'altro/.document-sources' }).Output | Should -Match 'nessun altro/\.document-sources'
+        (Invoke-Promotion $case @{ DOCUMENT_SOURCES_DIRECTORY = (New-Workspace 'vuota') }).Output | Should -Match "checkout di $Source assente"
+        (Invoke-Promotion $case @{ DOCUMENT_TEMPLATES_DIRECTORY = (New-Workspace 'vuota') }).Output | Should -Match 'checkout dei passi della documentazione assente'
+        Get-PromotionObstacle @{ SourcesFile = '.document-sources'; DraftBranch = 'staging' } ([pscustomobject]@{ sources = @() }) | Should -Match 'non elenca repository sorgente'
+    }
+
+    It 'Una cartella che la bozza non ha sparisce dal checkout' {
+        $case = New-PromotionCase
+        Save-Files $case.DocsMain @{ 'docs/glossario/termini.md' = "# Termini`n" } 'glossario solo in main'
+        $promotion = Invoke-Promotion $case @{ DOCUMENT_PATHS = 'docs/architecture;docs/glossario' }
+        $promotion.ExitCode | Should -Be 0 -Because $promotion.Output
+        Test-Path (Join-Path $case.DocsMain 'docs/glossario') | Should -BeFalse
+    }
+
+    It 'Promote-Documentation.ps1 fallisce con un errore del repository' {
+        $result = Invoke-Script "$Scripts/Documentation/Promote-Documentation.ps1" (New-Workspace 'rotto') (Get-PipelineEnvironment)
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'type=error\]promozione della bozza'
+    }
+}
+
+Describe 'Verifica delle sorgenti del documento (ADR-2233)' {
+    It 'Impronte uguali: il gate è verde' {
+        (Invoke-Gate (New-DocumentPullRequest)).ExitCode | Should -Be 0
+    }
+
+    It 'Un file generato in più è rosso con il nome' {
+        $pullRequest = New-DocumentPullRequest
+        $extra = "$Generated/containers/negozio-extra.dsl"
+        Save-Files $pullRequest @{ $extra = "extra`n" } 'docs: extra'
+        $gate = Invoke-Gate $pullRequest
+        $gate.ExitCode | Should -Be 1
+        $gate.Output | Should -Match "file generato non registrato in \.document-sources: $([regex]::Escape($extra))"
+    }
+
+    It 'Un file generato in meno è rosso con il nome' {
+        $pullRequest = New-DocumentPullRequest
+        Save-Files $pullRequest @{ $NotifierModel = $null } 'docs: notifier tolto'
+        $gate = Invoke-Gate $pullRequest
+        $gate.ExitCode | Should -Be 1
+        $gate.Output | Should -Match "file generato registrato in \.document-sources e assente: $([regex]::Escape($NotifierModel))"
+    }
+
+    It 'Un file generato con gli a capo CRLF ha la stessa impronta' {
+        $pullRequest = New-DocumentPullRequest
+        $path = Join-Path $pullRequest $NotifierModel
+        [IO.File]::WriteAllText($path, ([IO.File]::ReadAllText($path) -replace "`n", "`r`n"))
+        (Invoke-Gate $pullRequest).ExitCode | Should -Be 0
+    }
+
+    It 'Una PR senza .document-sources che non tocca i file generati passa' {
+        $pullRequest = New-DocumentPullRequest
+        Invoke-Git $pullRequest checkout -q -B solo-testo origin/main | Out-Null
+        Save-Files $pullRequest @{ $Page = (New-ValidDocs)[$Page] + "`nUna riga in piu'.`n" } 'docs: testo'
+        $gate = Invoke-Gate $pullRequest
+        $gate.ExitCode | Should -Be 0 -Because $gate.Output
+    }
+
+    It 'Una PR senza .document-sources che cambia file generati è respinta con il nome' {
+        $pullRequest = New-DocumentPullRequest
+        Invoke-Git $pullRequest checkout -q -B a-mano origin/main | Out-Null
+        Save-Files $pullRequest @{ $WorkerModel = "worker a mano`n" } 'docs: worker a mano'
+        $gate = Invoke-Gate $pullRequest
+        $gate.ExitCode | Should -Be 1
+        $gate.Output | Should -Match "file generato cambiato senza \.document-sources: $([regex]::Escape($WorkerModel))"
+    }
+
+    It 'Senza ramo di destinazione e senza .document-sources non c''e'' nulla da confrontare' {
+        $pullRequest = New-DocumentPullRequest
+        Invoke-Git $pullRequest checkout -q -B senza origin/main | Out-Null
+        (Invoke-Gate $pullRequest @{ TARGET_BRANCH = 'assente' }).ExitCode | Should -Be 0
+        Get-UnrecordedChanges @{ TargetBranch = ''; GeneratedPaths = @($Generated) } | Should -BeNullOrEmpty
+    }
+
+    It 'In modalità warn i rilievi sono avvisi, in modalità off non si verifica' {
+        $pullRequest = New-DocumentPullRequest
+        Save-Files $pullRequest @{ $NotifierModel = "a mano`n" } 'docs: a mano'
+        $warn = Invoke-Gate $pullRequest @{ GATE_MODE = 'warn' }
+        $warn.ExitCode | Should -Be 0
+        $warn.Output | Should -Match 'type=warning\].*file generato diverso'
+        (Invoke-Gate $pullRequest @{ GATE_MODE = 'off' }).Output | Should -Match 'Verifica delle sorgenti del documento disattivata'
+    }
+}
+
+Describe 'Passi del documento senza PR propria (ADR-2232)' {
+    It 'Nessun passo che scrive il documento apre una PR o un ramo' {
+        foreach ($template in 'adr-register.yaml', 'documentation-update.yaml', 'documentation-promote.yaml', 'documentation-sources.yaml') {
+            $text = @([IO.File]::ReadAllLines((Join-Path $Templates $template)) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+            $text | Should -Not -Match 'azureRepos-pull-request\.yaml|Publish-PullRequest' -Because "$template non apre PR"
+            $text | Should -Not -Match '(?m)^\s+- name: (branch|title)\s*$' -Because "$template non ha un ramo o un titolo di PR"
+        }
+        foreach ($script in 'Documentation/DocumentSources.ps1', 'Documentation/DocumentationUpdate.ps1', 'Adr/DecisionRegistration.ps1') {
+            [IO.File]::ReadAllText("$Scripts/$script") | Should -Not -Match "Publish-PullRequest|pullrequests[^\n]*'POST'|'POST'[^\n]*pullrequests|\bpush\b[^\n]*origin|Merge-PendingRegistration" -Because "$script non apre PR e non pubblica rami"
         }
     }
 
-    It 'Senza il ramo di bozza o senza il file delle sorgenti la documentazione si riscrive' {
-        (Invoke-PromotionIn $case.DocsMain @{ DraftBranch = 'assente' }).Message | Should -Match 'nessun \.draft-sources nel ramo assente'
-        (Invoke-PromotionIn $case.DocsMain @{ SourcesFile = 'altro/.draft-sources' }).Promoted | Should -BeFalse
+    It 'I passi della run hanno baseBranch, il gate e il guasto si usano senza parametri' {
+        foreach ($template in 'adr-register.yaml', 'documentation-update.yaml', 'documentation-promote.yaml', 'documentation-style.yaml') {
+            [IO.File]::ReadAllText((Join-Path $Templates $template)) | Should -Match '(?m)^\s+- name: baseBranch\s*$' -Because $template
+        }
+        foreach ($template in 'document-sources-verify.yaml', 'azureBoards-failure-report.yaml') {
+            $parameters = [IO.File]::ReadAllText((Join-Path $Templates $template)) -split '(?m)^steps:' | Select-Object -First 1
+            $names = [regex]::Matches($parameters, '(?m)^  - name: ').Count
+            $defaults = [regex]::Matches($parameters, '(?m)^    default:').Count
+            $defaults | Should -Be $names -Because "$template si usa senza parametri"
+        }
     }
 
-    It 'Un file delle sorgenti vuoto o un checkout assente non promuovono la bozza' {
-        Get-PromotionObstacle @{ SourcesFile = '.draft-sources'; DraftBranch = 'staging' } ([pscustomobject]@{ sources = @() }) | Should -Match 'non elenca repository sorgente'
-        Get-PromotionObstacle @{ SourcesDirectory = $case.Root; TargetBranch = 'main' } ([pscustomobject]@{ sources = @([pscustomobject]@{ repository = 'Assente'; tree = 'x' }) }) | Should -Be 'checkout di Assente assente'
-    }
-
-    It 'Un file delle sorgenti scritto senza la voce dei passi non promuove la bozza' {
-        Reset-Stub
-        $old = New-PromotionCase -WithoutTemplatesRecord
-        $outcome = Invoke-PromotionIn $old.DocsMain @{ SourcesDirectory = $old.MainSources; TemplatesDirectory = $old.MainTemplates }
-        $outcome.Promoted | Should -BeFalse
-        $outcome.Message | Should -Match '\.draft-sources del ramo staging non registra i passi che hanno scritto la bozza'
-        Get-StubRequests | Should -BeNullOrEmpty
-    }
-
-    It 'Un checkout dei passi assente non promuove la bozza' {
-        $draft = [pscustomobject]@{ sources = @(); templates = [pscustomobject]@{ repository = $TemplatesRepository; tree = 'x' } }
-        $draft.sources = @((Get-OriginFile $case.DocsOrigin 'staging' '.draft-sources' | ConvertFrom-Json).sources)
-        Get-PromotionObstacle @{ SourcesDirectory = $case.MainSources; TemplatesDirectory = (Join-Path $case.Root 'assente'); TargetBranch = 'main' } $draft | Should -Be 'checkout dei passi della documentazione assente'
-    }
-
-    It 'Come passo della pipeline fallisce con un errore se manca la cartella del checkout dei passi' {
-        $failed = Invoke-Script "$Scripts/Documentation/Promote-Documentation.ps1" $case.DocsMain (Get-PipelineEnvironment @{ DRAFT_SOURCES_DIRECTORY = $case.MainSources })
-        $failed.ExitCode | Should -Be 1
-        Get-Issues $failed.Output | Should -Match 'promozione della bozza: DRAFT_TEMPLATES_DIRECTORY'
-    }
-
-    It 'Una PR attiva dal ramo di bozza non ne apre un''altra' {
-        Reset-Stub @(@{ pullRequestId = 77 })
-        $outcome = Invoke-PromotionIn $case.DocsMain
-        $outcome.Promoted | Should -BeTrue
-        $outcome.Message | Should -Match 'PR 77'
-        @(Get-StubRequests | Where-Object method -NE 'GET') | Should -BeNullOrEmpty
-    }
-
-    It 'Un ramo principale che contiene gia'' la bozza vale come promosso senza PR' {
-        Reset-Stub
-        $other = New-PromotionCase
-        Complete-PullRequest $other.DocsOrigin 'staging' 'main'
-        $outcome = Invoke-PromotionIn $other.DocsMain @{ SourcesDirectory = $other.MainSources; TemplatesDirectory = $other.MainTemplates }
-        $outcome.Promoted | Should -BeTrue
-        $outcome.Message | Should -Match "contiene gia' la bozza"
-        Get-StubRequests | Should -BeNullOrEmpty
-    }
-
-    It 'Come passo della pipeline fallisce con un errore se manca la cartella dei checkout' {
-        $failed = Invoke-Script "$Scripts/Documentation/Promote-Documentation.ps1" $case.DocsMain (Get-PipelineEnvironment)
-        $failed.ExitCode | Should -Be 1
-        Get-Issues $failed.Output | Should -Match 'promozione della bozza: DRAFT_SOURCES_DIRECTORY'
-    }
-}
-
-Describe 'Allineamento della bozza al ramo principale (ADR-2127)' {
-    BeforeAll {
-        $case = New-PromotionCase
-    }
-
-    It 'Senza il ramo di bozza non apre nessuna PR' {
-        Reset-Stub
-        $result = Invoke-Script "$Scripts/Documentation/Sync-DocumentationDraft.ps1" $case.DocsMain (Get-PipelineEnvironment @{ DRAFT_BRANCH = 'assente' })
-        $result.ExitCode | Should -Be 0
-        $result.Output | Should -Match 'Nessun ramo assente'
-        Get-StubRequests | Should -BeNullOrEmpty
-    }
-
-    It 'Una bozza che contiene gia'' il ramo principale non riceve una PR' {
-        Reset-Stub
-        $result = Invoke-Script "$Scripts/Documentation/Sync-DocumentationDraft.ps1" $case.DocsMain (Get-PipelineEnvironment)
-        $result.ExitCode | Should -Be 0
-        $result.Output | Should -Match "contiene gia' main"
-        Get-StubRequests | Should -BeNullOrEmpty
-    }
-
-    It 'Un origin che non risponde ferma il passo con un errore' {
-        $broken = New-Workspace 'broken'
-        Invoke-Git $broken init -q -b main | Out-Null
-        Invoke-Git $broken remote add origin (Join-Path $broken 'assente.git') | Out-Null
-        $result = Invoke-Script "$Scripts/Documentation/Sync-DocumentationDraft.ps1" $broken (Get-PipelineEnvironment)
-        $result.ExitCode | Should -Be 1
-        Get-Issues $result.Output | Should -Match 'allineamento della bozza'
+    It 'La bozza non ha piu'' un passo di riallineamento' {
+        Test-Path (Join-Path $Templates 'documentation-draft-sync.yaml') | Should -BeFalse
+        Test-Path "$Scripts/Documentation/Sync-DocumentationDraft.ps1" | Should -BeFalse
     }
 }

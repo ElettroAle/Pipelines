@@ -12,8 +12,7 @@
 # checkout, nel progetto della pipeline.
 #
 # Riusato da:
-#   il consumer, dopo i passi che scrivono i file da proporre
-#   CI/Common/Steps/documentation-update.yaml
+#   il consumer, dopo i passi che scrivono i file da proporre, ad esempio la PR unica della run del documento
 #
 # Parametri
 # ─────────
@@ -21,7 +20,8 @@
 #   branch             → ramo della PR [REQUIRED]
 #   title              → titolo della PR e messaggio del commit [REQUIRED]
 #   description        → descrizione della PR (default: nessuna)
-#   descriptionFile    → file da aggiungere alla descrizione, se esiste (default: nessuno)
+#   descriptionFile    → file da aggiungere alla descrizione, separati da punto e virgola, se esistono
+#                        (default: nessuno)
 #   originDirectory    → checkout del repository che ha causato la modifica: la descrizione ne cita
 #                        l'ultimo commit, es. "Merged PR 12: ..." (default: nessuno)
 #   originLabel        → etichetta della riga che cita quel commit (default: Origin)

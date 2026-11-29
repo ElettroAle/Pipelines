@@ -2,27 +2,31 @@
 
 # ── CI Step: Promozione della bozza della documentazione ─────────────────────
 #
-# Primo passo della documentazione del ramo principale (V3/CI/Scripts/Documentation/Promote-Documentation.ps1):
+# Primo passo della run del documento del ramo principale (V3/CI/Scripts/Documentation/Promote-Documentation.ps1):
 # legge sourcesFile dal ramo draftBranch del documento e confronta l'albero git di ogni repository elencato con
 # quello del checkout che la run documenta, e l'albero dei template che hanno scritto la bozza con quello del
-# checkout dei template della run. Alberi tutti uguali: una PR in auto-complete da draftBranch a
-# targetBranch, con merge e senza cancellare il ramo, porta la bozza gia' verificata nel documento ufficiale, e la
-# variabile documentationPromoted vale True, cosi' modello, decisioni e testo (c4-read*, c4-describe, c4-generate,
-# adr-register, documentation-update) non girano. Un albero diverso, anche quello dei template, un checkout, il
-# file, la sua voce dei template o il ramo di bozza assenti: nessuna PR, e la run riscrive la documentazione come
-# senza bozza. L'identita' della build deve leggere e contribuire al repository del documento e contribuire
-# alle PR.
+# checkout dei template della run. Alberi tutti uguali: le cartelle e i file di paths del ramo di bozza sostituiscono
+# per intero quelli del checkout, file tolti compresi, e la variabile documentationPromoted vale True, cosi' modello,
+# decisioni e testo (c4-read*, c4-describe, c4-generate, adr-register, documentation-update, documentation-style,
+# le correzioni di flows-verify) non girano e la PR della
+# run porta la bozza gia' verificata. Il passo non apre PR. Un albero diverso, anche quello dei template, un
+# checkout, il file, la sua voce dei template o il ramo di bozza assenti: il checkout non cambia e la run riscrive
+# il documento come senza bozza. L'identita' della build deve leggere il repository del documento.
 #
 # Riusato da:
-#   il consumer, come primo passo della documentazione dopo l'integrazione nel ramo principale
+#   il consumer, come primo passo della run del documento del ramo principale
 #
 # Parametri
 # ─────────
+#   paths              → cartelle e file del documento che la bozza porta, relativi a workingDirectory: gli stessi
+#                        della PR della run (default: docs/architecture e docs/decisions)
 #   sourcesDirectory   → cartella con il checkout di ogni repository sorgente in <repository>
 #                        (default: $(Pipeline.Workspace)/sources)
 #   draftBranch        → ramo di bozza del documento (default: staging)
-#   targetBranch       → ramo principale del documento (default: main)
-#   sourcesFile        → file delle sorgenti della bozza (default: .draft-sources)
+#   baseBranch         → ramo principale del documento da cui parte la run, come negli altri passi della run
+#                        (default: targetBranch)
+#   targetBranch       → ramo principale del documento, senza baseBranch (default: main)
+#   sourcesFile        → file delle sorgenti della bozza (default: .document-sources)
 #   workingDirectory   → checkout del repository del documento (default: $(Build.SourcesDirectory))
 #   templatesDirectory → checkout del repo dei template, confrontato con quello della bozza
 #                        (default: $(Pipeline.Workspace)/pipeline-templates)
@@ -30,6 +34,12 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 parameters:
+  - name: paths
+    type: object
+    default:
+      - 'docs/architecture'
+      - 'docs/decisions'
+
   - name: sourcesDirectory
     type: string
     default: '$(Pipeline.Workspace)/sources'
@@ -38,13 +48,17 @@ parameters:
     type: string
     default: 'staging'
 
+  - name: baseBranch
+    type: string
+    default: ''
+
   - name: targetBranch
     type: string
     default: 'main'
 
   - name: sourcesFile
     type: string
-    default: '.draft-sources'
+    default: '.document-sources'
 
   - name: workingDirectory
     type: string
@@ -64,9 +78,10 @@ steps:
       workingDirectory: '${{ parameters.workingDirectory }}'
       pwsh: true
     env:
-      DRAFT_SOURCES_DIRECTORY: ${{ parameters.sourcesDirectory }}
-      DRAFT_TEMPLATES_DIRECTORY: ${{ parameters.templatesDirectory }}
-      DRAFT_SOURCES_FILE: ${{ parameters.sourcesFile }}
+      DOCUMENT_PATHS: ${{ join(';', parameters.paths) }}
+      DOCUMENT_SOURCES_DIRECTORY: ${{ parameters.sourcesDirectory }}
+      DOCUMENT_TEMPLATES_DIRECTORY: ${{ parameters.templatesDirectory }}
+      DOCUMENT_SOURCES_FILE: ${{ parameters.sourcesFile }}
       DRAFT_BRANCH: ${{ parameters.draftBranch }}
-      TARGET_BRANCH: ${{ parameters.targetBranch }}
+      TARGET_BRANCH: ${{ coalesce(parameters.baseBranch, parameters.targetBranch) }}
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
