@@ -341,6 +341,50 @@ Describe 'Publish-PullRequest' {
         It 'apre la PR' { @(Get-StubRequests | Where-Object method -EQ 'POST').Count | Should -Be 1 }
     }
 
+    Context 'con un percorso che non esiste ne'' nel checkout ne'' nella destinazione' {
+        BeforeAll {
+            Reset-Stub
+            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'uguale' }
+            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_PATHS = "$Generated;.documentation-change" }
+        }
+
+        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
+
+        It 'non crea il ramo' { Test-OriginBranch $checkout | Should -BeFalse }
+
+        It 'non apre la PR' { @(Get-StubRequests | Where-Object method -EQ 'POST').Count | Should -Be 0 }
+    }
+
+    Context 'con un percorso assente nel checkout accanto a una parte cambiata' {
+        BeforeAll {
+            Reset-Stub
+            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
+            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
+            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_PATHS = ".documentation-change;$Generated" }
+        }
+
+        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
+
+        It 'porta la parte cambiata sul ramo' { Get-OriginFile $checkout "refs/heads/$Branch" "$Generated/contoso.shop.ai.dsl" | Should -Be 'nuova' }
+
+        It 'apre la PR' { @(Get-StubRequests | Where-Object method -EQ 'POST').Count | Should -Be 1 }
+    }
+
+    Context 'con un file della destinazione che il checkout non ha piu''' {
+        BeforeAll {
+            Reset-Stub
+            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'parte'; '.documentation-change' = 'impronta' }
+            Remove-Item (Join-Path $checkout.Clone '.documentation-change')
+            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_PATHS = "$Generated;.documentation-change" }
+        }
+
+        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
+
+        It 'toglie il file dal ramo' { Get-OriginFile $checkout "refs/heads/$Branch" '.documentation-change' | Should -BeNullOrEmpty }
+
+        It 'apre la PR' { @(Get-StubRequests | Where-Object method -EQ 'POST').Count | Should -Be 1 }
+    }
+
     Context 'con una PR gia'' attiva sul ramo' {
         BeforeAll {
             Reset-Stub -Active @(@{ pullRequestId = 77; createdBy = @{ id = 'build-identity' } })

@@ -139,10 +139,9 @@ function Copy-Paths([string]$Worktree) {
         Invoke-Git $Worktree rm -r -q -f --ignore-unmatch -- $relative | Out-Null
         $destination = Join-Path $Worktree $relative
         Remove-Item -Recurse -Force $destination -ErrorAction SilentlyContinue
-        if (Test-Path $path) {
-            New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
-            Copy-Item -Recurse -Force $path $destination
-        }
+        if (-not (Test-Path $path)) { continue }
+        New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
+        Copy-Item -Recurse -Force $path $destination
         Invoke-Git $Worktree add -A -- $relative | Out-Null
     }
 }
