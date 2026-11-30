@@ -72,7 +72,7 @@ function Publish-RunFailure($Settings) {
     if (-not $failure) { $failure = @{ Step = 'job'; Message = 'job fallito senza un passo fallito nella timeline' } }
     $key = "$($Settings.PipelineName)|$($failure.Step)|$(ConvertTo-FailureCause $failure.Message)"
     $title = "$($Settings.PipelineName): $($failure.Step) fallito"
-    $workItem = Publish-FailureWorkItem $Settings.Board $key $title (Get-FailureHtml $Settings $failure) @(Get-PipelineTag $Settings.PipelineName)
+    $workItem = Publish-FailureWorkItem $Settings.Board (Get-FailureTag $key) $title (Get-FailureHtml $Settings $failure) @(Get-PipelineTag $Settings.PipelineName)
     $verb = if ($workItem.Created) { 'aperto' } else { 'aggiornato' }
     return "Guasto di $($Settings.PipelineName) nel passo $($failure.Step): work item $($workItem.Id) $verb"
 }

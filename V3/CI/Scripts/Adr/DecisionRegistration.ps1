@@ -333,8 +333,14 @@ function Get-IntegrationLabel($Integration) {
     return $label
 }
 
-function Get-RejectionKey($Settings, $Task) {
-    return "decision-registration|$($Settings.TargetBranch)|$($Task.Id)"
+# Un Task rifiutato e' la stessa causa su ogni ramo e in ogni run: una bozza ricostruita da main rilegge le stesse
+# integrazioni. I work item aperti prima del tag hanno solo il titolo, che inizia cosi'.
+function Get-RejectionTag($Task) {
+    return "decision-rejected:$($Task.Id)"
+}
+
+function Get-RejectionLegacyTitle($Task) {
+    return "Decisione del Task $($Task.Id) non registrata"
 }
 
 function New-RegistrationBoard($Settings) {
@@ -346,16 +352,16 @@ function New-RegistrationBoard($Settings) {
 }
 
 function New-RejectionWorkItem($Settings, $Task, $Integration, [string[]]$Reasons) {
-    $title = "Decisione del Task $($Task.Id) non registrata in $($Settings.TargetBranch): $($Reasons -join '; ')"
+    $title = "$(Get-RejectionLegacyTitle $Task): $($Reasons -join '; ')"
     $reasons = @($Reasons | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
     $steps = "<p>La decisione del Task $($Task.Id), arrivato nel ramo $(ConvertTo-HtmlText $Integration.Branch) con la $(ConvertTo-HtmlText (Get-IntegrationLabel $Integration)), non entra nel corpus delle decisioni.</p><p>Motivi:</p><ul>$reasons</ul>"
     $relation = @{ op = 'add'; path = '/relations/-'; value = @{ rel = 'System.LinkTypes.Related'; url = "$($Settings.CollectionUri)/_apis/wit/workItems/$($Task.Id)" } }
-    return (Publish-FailureWorkItem (New-RegistrationBoard $Settings) (Get-RejectionKey $Settings $Task) $title $steps @() @($relation)).Id
+    return (Publish-FailureWorkItem (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $title $steps @() @($relation) (Get-RejectionLegacyTitle $Task)).Id
 }
 
 function Close-RejectionWorkItems($Settings, $Task, [string]$Decision) {
     $html = "<p>La decisione del Task $($Task.Id) e' entrata nel corpus come $(ConvertTo-HtmlText $Decision).</p>"
-    Close-FailureWorkItemsQuietly (New-RegistrationBoard $Settings) (Get-FailureTag (Get-RejectionKey $Settings $Task)) $html | Out-Null
+    Close-FailureWorkItemsQuietly (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $html (Get-RejectionLegacyTitle $Task) | Out-Null
 }
 
 function Save-Description($Settings, [string[]]$Lines) {

@@ -2,9 +2,9 @@
 
 # Board locale con stato per i test dei work item per causa. I work item vivono in workitems.json: la creazione
 # (POST .../wit/workitems/$<tipo>) ne aggiunge uno con id da 5001, la modifica (PATCH .../wit/workitems/<id>) cambia
-# stato e accoda i commenti di System.History, la query WIQL (POST .../wit/wiql) restituisce quelli del tipo e del
-# tag della query e con uno stato diverso da quelli esclusi. La timeline di una build (GET
-# .../build/builds/<id>/timeline) e' timeline.json. failing forza un errore 500 a ogni richiesta. Ogni richiesta
+# stato e accoda i commenti di System.History, la query WIQL (POST .../wit/wiql) restituisce quelli del tipo, con il
+# tag della query o con il titolo che contiene il testo della query, e con uno stato diverso da quelli esclusi. La
+# timeline di una build (GET .../build/builds/<id>/timeline) e' timeline.json. failing forza un errore 500 a ogni richiesta. Ogni richiesta
 # resta in request-<n>.json con metodo, percorso e corpo.
 
 function Start-BoardStub {
@@ -48,7 +48,8 @@ function Start-BoardStub {
                 $type = [regex]::Match($query, "\[System\.WorkItemType\] = '([^']*)'").Groups[1].Value
                 $tag = [regex]::Match($query, "\[System\.Tags\] CONTAINS '([^']*)'").Groups[1].Value
                 $excluded = @([regex]::Matches($query, "\[System\.State\] <> '([^']*)'") | ForEach-Object { $_.Groups[1].Value })
-                $found = @($items | Where-Object { $_.type -eq $type -and @($_.tags) -contains $tag -and $excluded -notcontains $_.state })
+                $title = [regex]::Match($query, "\[System\.Title\] CONTAINS '([^']*)'").Groups[1].Value.Replace("''", "'")
+                $found = @($items | Where-Object { $_.type -eq $type -and (@($_.tags) -contains $tag -or ($title -and "$($_.title)".Contains($title))) -and $excluded -notcontains $_.state })
                 $payload = @{ workItems = @($found | ForEach-Object { @{ id = $_.id } }) }
             }
             elseif ($method -eq 'POST' -and $path -match '/_apis/wit/workitems/\$(.+)$') {

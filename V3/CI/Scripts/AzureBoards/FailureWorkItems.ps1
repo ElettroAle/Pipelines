@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Un work item per causa (Publish-FailureReport.ps1, i rifiuti della registrazione delle decisioni e
-# dell'aggiornamento della documentazione). La causa e' una chiave di testo; il work item porta il tag
-# failure:<impronta della chiave>, cosi' la run dopo con la stessa causa lo ritrova: lo aggiorna con un commento
-# invece di aprirne un altro, e lo chiude quando la causa sparisce.
+# dell'aggiornamento della documentazione). La causa e' un tag, come failure:<impronta di una chiave>: la run dopo con
+# la stessa causa, su qualunque ramo, ritrova il work item aperto, lo aggiorna con un commento invece di aprirne un
+# altro, e lo chiude quando la causa sparisce. I work item aperti prima del tag si ritrovano dal loro titolo.
 
 $FailureTagPrefix = 'failure:'
 $FailureTagLength = 12
@@ -57,11 +57,13 @@ function ConvertTo-WiqlText([string]$Text) {
     return $Text.Replace("'", "''")
 }
 
-function Find-OpenFailureWorkItems($Board, [string]$Tag) {
+function Find-OpenFailureWorkItems($Board, [string]$Tag, [string]$LegacyTitle = '') {
+    $cause = "[System.Tags] CONTAINS '$(ConvertTo-WiqlText $Tag)'"
+    if ($LegacyTitle) { $cause = "($cause OR [System.Title] CONTAINS '$(ConvertTo-WiqlText $LegacyTitle)')" }
     $conditions = @(
         '[System.TeamProject] = @project'
         "[System.WorkItemType] = '$(ConvertTo-WiqlText $Board.WorkItemType)'"
-        "[System.Tags] CONTAINS '$(ConvertTo-WiqlText $Tag)'"
+        $cause
         "[System.State] <> '$(ConvertTo-WiqlText $Board.ClosedState)'"
         "[System.State] <> '$FailureRemovedState'"
     )
@@ -83,9 +85,8 @@ function Add-FailureComment($Board, [int]$Id, [string]$Html) {
 
 # La stessa causa ancora aperta riceve un commento; altrimenti si apre il work item con il tag della causa e i tag
 # indicati. Restituisce l'id e se il work item e' nuovo.
-function Publish-FailureWorkItem($Board, [string]$Key, [string]$Title, [string]$Html, [string[]]$Tags = @(), [object[]]$Operations = @()) {
-    $tag = Get-FailureTag $Key
-    $open = @(Find-OpenFailureWorkItems $Board $tag) | Select-Object -First 1
+function Publish-FailureWorkItem($Board, [string]$Tag, [string]$Title, [string]$Html, [string[]]$Tags = @(), [object[]]$Operations = @(), [string]$LegacyTitle = '') {
+    $open = @(Find-OpenFailureWorkItems $Board $Tag $LegacyTitle) | Select-Object -First 1
     if ($open) {
         Add-FailureComment $Board $open $Html
         return @{ Id = $open; Created = $false }
@@ -93,7 +94,7 @@ function Publish-FailureWorkItem($Board, [string]$Key, [string]$Title, [string]$
     $fields = @(
         @{ op = 'add'; path = '/fields/System.Title'; value = Limit-FailureTitle $Title }
         @{ op = 'add'; path = '/fields/Microsoft.VSTS.TCM.ReproSteps'; value = $Html }
-        @{ op = 'add'; path = '/fields/System.Tags'; value = (@($tag) + @($Tags | Where-Object { $_ })) -join '; ' }
+        @{ op = 'add'; path = '/fields/System.Tags'; value = (@($Tag) + @($Tags | Where-Object { $_ })) -join '; ' }
     )
     if ($Board.AreaPath) { $fields += @{ op = 'add'; path = '/fields/System.AreaPath'; value = $Board.AreaPath } }
     $type = [uri]::EscapeDataString($Board.WorkItemType)
@@ -109,9 +110,9 @@ function Close-FailureWorkItem($Board, [int]$Id, [string]$Html) {
     Invoke-FailureBoardApi $Board 'PATCH' "wit/workitems/$Id" $operations 'application/json-patch+json' | Out-Null
 }
 
-# Chiude ogni work item aperto con il tag: la causa e' sparita. Restituisce gli id chiusi.
-function Close-FailureWorkItems($Board, [string]$Tag, [string]$Html) {
-    $closed = foreach ($id in Find-OpenFailureWorkItems $Board $Tag) {
+# Chiude ogni work item aperto della causa: la causa e' sparita. Restituisce gli id chiusi.
+function Close-FailureWorkItems($Board, [string]$Tag, [string]$Html, [string]$LegacyTitle = '') {
+    $closed = foreach ($id in Find-OpenFailureWorkItems $Board $Tag $LegacyTitle) {
         Close-FailureWorkItem $Board $id $Html
         $id
     }
@@ -119,8 +120,8 @@ function Close-FailureWorkItems($Board, [string]$Tag, [string]$Html) {
 }
 
 # La chiusura e' pulizia: un errore della board non ferma il passo che ha gia' fatto il suo lavoro.
-function Close-FailureWorkItemsQuietly($Board, [string]$Tag, [string]$Html) {
-    try { return Close-FailureWorkItems $Board $Tag $Html }
+function Close-FailureWorkItemsQuietly($Board, [string]$Tag, [string]$Html, [string]$LegacyTitle = '') {
+    try { return Close-FailureWorkItems $Board $Tag $Html $LegacyTitle }
     catch {
         Write-Host "##vso[task.logissue type=warning]work item della causa risolta non chiusi: $($_.Exception.Message)"
         return @()

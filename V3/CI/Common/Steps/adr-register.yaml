@@ -14,8 +14,9 @@
 # nomina una decisione la sostituisce. Esiti:
 #   - decisioni registrate: le decisioni e il punto di partenza nuovo restano nel checkout;
 #   - Task senza ADR, ADR non in Markdown o decisione respinta dalla verifica del corpus: il corpus non cambia e il
-#     Task ha un solo work item di tipo workItemType che nomina il Task, la PR, il ramo e il motivo, aggiornato a
-#     ogni run e chiuso quando la decisione entra;
+#     Task ha un solo work item di tipo workItemType, con il tag decision-rejected:<Task>, che nomina il Task, la
+#     PR, il ramo e il motivo, aggiornato a ogni run di ogni ramo e chiuso quando la decisione entra; un work item
+#     aperto prima del tag si ritrova dal titolo «Decisione del Task <Task> non registrata»;
 #   - nessun Task: il checkout non cambia;
 #   - passo fallito: nulla cambia, la run successiva riprende dallo stesso punto di partenza.
 # Senza punto di partenza il passo lo registra senza registrare decisioni. Il checkout deve partire da baseBranch.

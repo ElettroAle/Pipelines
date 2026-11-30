@@ -246,7 +246,8 @@ Describe 'Register-Decisions' {
         $bug.Count | Should -Be 1
         $bug[0].Path | Should -Be "/$Project/_apis/wit/workitems/`$Bug"
         $operations = $bug[0].Body | ConvertFrom-Json
-        ($operations | Where-Object path -EQ '/fields/System.Title').value | Should -BeLike "Decisione del Task 1606 non registrata in main: *$motivo*"
+        ($operations | Where-Object path -EQ '/fields/System.Title').value | Should -BeLike "Decisione del Task 1606 non registrata: *$motivo*"
+        ($operations | Where-Object path -EQ '/fields/System.Tags').value -split '; ' | Should -Be @('decision-rejected:1606')
         ($operations | Where-Object path -EQ '/fields/Microsoft.VSTS.TCM.ReproSteps').value | Should -Match 'PR 1306 di Negozio.Infra'
         ($operations | Where-Object path -EQ '/relations/-').value.url | Should -Be "$($Stub.Endpoint)/_apis/wit/workItems/1606"
         (Get-Text '.decisions-baseline').Trim() | Should -Not -Be $Baseline
@@ -273,7 +274,8 @@ Describe 'Register-Decisions' {
         @(Get-NewDecisions).Name | Should -Be @('0004-notifiche-in-staging.md')
         $outcome.WorkItems | Should -Be @(9001)
         $operations = (Get-BugRequests)[0].Body | ConvertFrom-Json
-        ($operations | Where-Object path -EQ '/fields/System.Title').value | Should -BeLike 'Decisione del Task 1606 non registrata in staging: *'
+        ($operations | Where-Object path -EQ '/fields/System.Title').value | Should -BeLike 'Decisione del Task 1606 non registrata: *'
+        ($operations | Where-Object path -EQ '/fields/System.Tags').value | Should -Be 'decision-rejected:1606' -Because 'la causa non dipende dal ramo'
         ($operations | Where-Object path -EQ '/fields/Microsoft.VSTS.TCM.ReproSteps').value | Should -Match 'arrivato nel ramo main con la PR 1306 di Negozio.Infra'
     }
 
@@ -344,7 +346,7 @@ Describe 'Register-Decisions' {
         Get-NewDecisions | Should -BeNullOrEmpty
     }
 
-    It 'aggiorna con un commento il work item ancora aperto dello stesso Task invece di aprirne un altro (ADR-2237)' {
+    It 'aggiorna con un commento il work item ancora aperto dello stesso Task, anche aperto da un altro ramo o dal flusso precedente, invece di aprirne un altro (ADR-2237)' {
         $script:Repository = New-DecisionsRepository
         Set-RegistrationEnvironment
         Set-Board @(Direct 1306 @(1606)) @{ 1606 = @{ Description = '' } } -OpenWorkItems @(8123) | Out-Null
@@ -359,7 +361,7 @@ Describe 'Register-Decisions' {
         $patch[0].Path | Should -Be "/$Project/_apis/wit/workitems/8123"
         ($patch[0].Body | ConvertFrom-Json).path | Should -Be '/fields/System.History'
         $query = (@(Get-AzureDevOpsRequests $Stub | Where-Object Path -Like '*/wit/wiql')[0].Body | ConvertFrom-Json).query
-        $query | Should -Match "\[System\.Tags\] CONTAINS '$([regex]::Escape((Get-FailureTag 'decision-registration|main|1606')))'"
+        $query | Should -Match ([regex]::Escape("([System.Tags] CONTAINS 'decision-rejected:1606' OR [System.Title] CONTAINS 'Decisione del Task 1606 non registrata')"))
         $query | Should -Match "\[System\.WorkItemType\] = 'Bug'"
     }
 
@@ -374,6 +376,8 @@ Describe 'Register-Decisions' {
         $operations = @((Get-PatchRequests)[0].Body | ConvertFrom-Json)
         ($operations | Where-Object path -EQ '/fields/System.State').value | Should -Be 'Closed'
         ($operations | Where-Object path -EQ '/fields/System.History').value | Should -Match '0004-ora-entra'
+        $query = (@(Get-AzureDevOpsRequests $Stub | Where-Object Path -Like '*/wit/wiql')[0].Body | ConvertFrom-Json).query
+        $query | Should -Match ([regex]::Escape("([System.Tags] CONTAINS 'decision-rejected:1600' OR [System.Title] CONTAINS 'Decisione del Task 1600 non registrata')"))
     }
 
     It 'registra anche se la board non chiude il work item risolto' {

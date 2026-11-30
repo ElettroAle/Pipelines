@@ -200,6 +200,42 @@ Describe 'Causa di un guasto' {
     }
 }
 
+Describe 'Work item per causa con un titolo del flusso precedente (ADR-2237)' {
+    BeforeAll {
+        function New-TestBoard {
+            $settings = New-FailureBoard
+            $settings.CollectionUri = "$($Board.Endpoint)/organizzazione"
+            $settings.Project = 'Progetto'
+            $settings.AccessToken = 'token'
+            return $settings
+        }
+    }
+
+    It 'un work item aperto senza il tag ma con il titolo del flusso precedente riceve il commento, non un doppione' {
+        Reset-BoardStub $Board @(@{ id = 2224; type = 'Bug'; state = 'New'; title = 'Decisione del Task 2194 non registrata in staging: decisione non in Markdown'; tags = @(); comments = @() })
+        $published = Publish-FailureWorkItem (New-TestBoard) 'decision-rejected:2194' 'Decisione del Task 2194 non registrata: decisione non in Markdown' '<p>di nuovo</p>' -LegacyTitle 'Decisione del Task 2194 non registrata'
+        $published.Id | Should -Be 2224
+        $published.Created | Should -BeFalse
+        $items = @(Get-BoardWorkItems $Board)
+        $items.Count | Should -Be 1
+        @($items[0].comments) | Should -Be @('<p>di nuovo</p>')
+    }
+
+    It 'il titolo di un altro Task non conta come la stessa causa' {
+        Reset-BoardStub $Board @(@{ id = 2225; type = 'Bug'; state = 'New'; title = 'Decisione del Task 21945 non registrata in staging: decisione non in Markdown'; tags = @(); comments = @() })
+        $published = Publish-FailureWorkItem (New-TestBoard) 'decision-rejected:2194' 'Decisione del Task 2194 non registrata: decisione non in Markdown' '<p>nuovo</p>' -LegacyTitle 'Decisione del Task 2194 non registrata'
+        $published.Created | Should -BeTrue
+        @((Get-BoardWorkItems $Board | Where-Object id -EQ $published.Id).tags) | Should -Contain 'decision-rejected:2194'
+    }
+
+    It 'la causa risolta chiude anche il work item del flusso precedente' {
+        Reset-BoardStub $Board @(@{ id = 2226; type = 'Bug'; state = 'New'; title = 'Decisione del Task 2194 non registrata in main: motivo'; tags = @(); comments = @() })
+        $closed = @(Close-FailureWorkItems (New-TestBoard) 'decision-rejected:2194' '<p>registrata</p>' -LegacyTitle 'Decisione del Task 2194 non registrata')
+        $closed | Should -Be @(2226)
+        (Get-BoardWorkItems $Board)[0].state | Should -Be 'Closed'
+    }
+}
+
 Describe 'azureBoards-failure-report.yaml (ADR-2237)' {
     BeforeAll { $script:Text = [IO.File]::ReadAllText($Template) -replace "`r`n", "`n" }
 
