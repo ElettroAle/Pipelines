@@ -137,6 +137,9 @@
             @{ Text = 'Riceve il traffico pubblico e lo inoltra a {0}.'; Lists = @('Outgoing.Origin') }
         )
     }
+    NodeFallbackDescription = @(
+        @{ Text = 'Dichiarato nel modulo {0}.'; Lists = @('Modules') }
+    )
     ResourceGroupTable = @{ Group = 'Gruppo di risorse'; Content = 'Contenuto'; Module = 'Modulo' }
     TextLanguage   = 'italiano'
     AdrSections    = @('Contesto e problema', 'Opzioni considerate', 'Esito della decisione')

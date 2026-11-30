@@ -137,6 +137,9 @@
             @{ Text = 'Receives the public traffic and forwards it to {0}.'; Lists = @('Outgoing.Origin') }
         )
     }
+    NodeFallbackDescription = @(
+        @{ Text = 'Declared in the module {0}.'; Lists = @('Modules') }
+    )
     ResourceGroupTable = @{ Group = 'Resource group'; Content = 'Content'; Module = 'Module' }
     TextLanguage   = 'English'
     AdrSections    = @('Context and Problem Statement', 'Considered Options', 'Decision Outcome')
