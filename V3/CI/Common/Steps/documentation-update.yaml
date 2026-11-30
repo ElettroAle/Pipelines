@@ -8,11 +8,14 @@
 # verifiche indicate giudicano ogni stesura, e una stesura che porta rilievi nuovi torna al modello con i motivi,
 # fino a maxDrafts stesure. Il passo non apre PR ne' rami: scrive nel checkout, e la PR della run, aperta dal
 # consumer con azureRepos-pull-request.yaml dopo l'ultimo passo, porta i documenti e changeFile. changeFile registra
-# l'impronta SHA-256 del cambiamento documentato e i documenti scritti: se changeFile del ramo targetBranch porta la
-# stessa impronta, il passo ne riprende quei documenti senza chiamare il modello. Esiti:
+# l'impronta SHA-256 del cambiamento documentato e i documenti scritti. Lo stesso esito, con i documenti scritti, va
+# subito sul ramo documentation-changes, unico per tutti i rami, sotto l'impronta del cambiamento: se quel ramo o
+# changeFile del ramo targetBranch portano la stessa impronta, il passo riprende esito e documenti senza chiamare il
+# modello, anche se la run che li ha pagati e' fallita prima della PR. Esiti:
 #   - stesura accettata: i documenti riscritti e changeFile restano nel checkout;
-#   - stesure tutte scartate: i documenti non cambiano e il ramo di destinazione ha un solo work item di tipo
-#     workItemType con il cambiamento e i motivi, aggiornato a ogni run e chiuso quando un aggiornamento riesce;
+#   - stesure tutte scartate: i documenti non cambiano e il documento ha un solo work item di tipo workItemType, con
+#     il tag documentation-rejected, il cambiamento e i motivi, aggiornato a ogni run di ogni ramo e chiuso quando un
+#     aggiornamento riesce;
 #   - modello non disponibile: il passo fallisce senza cambiare nulla, la run successiva riprende lo stesso
 #     cambiamento;
 #   - nessun cambiamento: nessuna chiamata al modello.
@@ -20,7 +23,8 @@
 # commit di originDirectory. Con provider foundry l'accesso al modello passa dalla service connection con un token
 # Entra ID (AzureCLI@2); con provider anthropic il passo e' un PowerShell@2 senza service connection e la chiave e'
 # una variabile segreta del consumer, mappata in ANTHROPIC_API_KEY. Il checkout deve partire da baseBranch.
-# L'identita' della build deve leggere il repository del documento e creare e modificare work item. La lingua delle
+# L'identita' della build deve leggere il repository del documento, creare e modificare work item e scrivere il ramo
+# documentation-changes. La lingua delle
 # voci delle versioni segue DOCUMENT_LANGUAGE (document-language.yaml). Le verifiche dei diagrammi richiedono Java
 # 17 e Node.js. Dopo la promozione della bozza (documentation-promote.yaml) il passo non gira.
 #
