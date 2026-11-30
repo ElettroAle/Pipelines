@@ -1917,6 +1917,40 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
         }
     }
 
+    It "Un file giudicato senza rilievi ne' correzioni si salva una volta sola, con l'impronta che non cambia" {
+        Reset-Stub
+        $repository = New-RunRepository $Filled
+        try {
+            $res = Invoke-RunStyleCheck $repository
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
+            $entry.output | Should -Be $entry.input
+            @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements) | Should -Be @("$($entry.input).json")
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
+    It "Il ramo dei giudizi e' quello che il consumer indica, e un push respinto resta un avviso nel riepilogo" {
+        Reset-Stub
+        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+        $repository = New-RunRepository $Filled
+        try {
+            $named = Invoke-RunStyleCheck $repository @{ STYLE_JUDGEMENTS_BRANCH = 'docs-bot/judgements' }
+            $named.ExitCode | Should -Be 0 -Because $named.Output
+            Get-OriginBranches $repository | Should -Be @('refs/heads/docs-bot/judgements', 'refs/heads/main')
+        }
+        finally { Remove-RunRepository $repository }
+        $repository = New-RunRepository $Filled
+        [IO.File]::WriteAllText((Join-Path $repository.Bare 'hooks/pre-receive'), "#!/bin/sh`nexit 1`n")
+        try {
+            $refused = Invoke-RunStyleCheck $repository
+            $refused.ExitCode | Should -Be 0 -Because $refused.Output
+            Get-Issues $refused.Output 'warning' | Where-Object { $_ -match 'non salvato sul ramo style-judgements' } | Should -Not -BeNullOrEmpty
+            $refused.Output | Should -Match 'Giudizio dello stile: .*giudizi non salvati sul ramo style-judgements: 1'
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
     It "Un ramo di base assente dall'origin ferma il passo nominandolo" {
         Reset-Stub
         $repository = New-RunRepository $Filled
@@ -1956,7 +1990,9 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
 
     It "documentation-style.yaml riceve baseBranch, findingsFile e cacheFile e non gira dopo la promozione della bozza" {
         $template = [IO.File]::ReadAllText((Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Common/Steps/documentation-style.yaml")) -replace "`r`n", "`n"
-        foreach ($name in 'baseBranch', 'targetBranch', 'findingsFile', 'cacheFile') { $template | Should -Match "(?m)^  - name: $name$" }
+        foreach ($name in 'baseBranch', 'targetBranch', 'findingsFile', 'cacheFile', 'judgementsBranch') { $template | Should -Match "(?m)^  - name: $name$" }
+        $template | Should -Match "(?m)^  - name: judgementsBranch\n    type: string\n    default: 'style-judgements'$"
+        ([regex]::Matches($template, '(?m)^        STYLE_JUDGEMENTS_BRANCH: \$\{\{ parameters\.judgementsBranch \}\}$')).Count | Should -Be 2
         ([regex]::Matches($template, '(?m)^        STYLE_BASE_BRANCH: \$\{\{ parameters\.baseBranch \}\}$')).Count | Should -Be 2
         ([regex]::Matches($template, '(?m)^        STYLE_FINDINGS_FILE: \$\{\{ parameters\.findingsFile \}\}$')).Count | Should -Be 2
         ([regex]::Matches($template, "(?m)^      condition: and\(succeeded\(\), ne\(variables\['documentationPromoted'\], 'True'\)\)$")).Count | Should -Be 2

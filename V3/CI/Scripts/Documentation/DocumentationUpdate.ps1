@@ -70,7 +70,7 @@ function Get-UpdateSettings {
         Guides             = Split-List $env:DOCS_UPDATE_GUIDES
         ChangePaths        = if ($changePaths) { $changePaths } else { @($decisions, "$docs/c4/generated") }
         ChangeFile         = Get-Setting $env:DOCS_UPDATE_CHANGE_FILE '.documentation-change'
-        StoreBranch        = 'documentation-changes'
+        ChangesBranch      = (Get-Setting $env:DOCS_UPDATE_CHANGES_BRANCH 'documentation-changes') -replace '^refs/heads/', ''
         Verifications      = if ($verifications) { $verifications } else { $DefaultVerifications }
         MaxDrafts          = [math]::Max(1, [int](Get-Setting $env:DOCS_UPDATE_MAX_DRAFTS '3'))
         StyleGuide         = Get-Setting $env:STYLE_GUIDE ''
@@ -171,18 +171,21 @@ function Save-DocumentedChange($Settings, $Change, [string]$Status, [string[]]$D
 # Il ramo delle stesure tiene il lavoro pagato per ogni cambiamento, sotto la sua impronta, per le run di tutti i
 # rami: una run fallita dopo l'aggiornamento non ha aperto la PR, e la successiva lo riprende da li'.
 function Read-StoredChange($Settings, $Change) {
-    $reference = Update-SideStore $Settings.StoreBranch
+    $reference = Update-SideStore $Settings.ChangesBranch
     $record = Read-SideStoreJson $reference "$($Change.Fingerprint)/record.json"
     if (-not $record) { return $null }
-    return @{ Reference = "${reference}:$($Change.Fingerprint)"; Source = "dal ramo $($Settings.StoreBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
+    return @{ Reference = "${reference}:$($Change.Fingerprint)"; Source = "dal ramo $($Settings.ChangesBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
 }
 
 function Save-StoredChange($Settings, $Change, [string]$Status, [string[]]$Documents) {
     $record = [ordered]@{ change = $Change.Fingerprint; status = $Status; documents = @($Documents) }
     $files = [ordered]@{ "$($Change.Fingerprint)/record.json" = (ConvertTo-Json -InputObject $record -Depth 3) + "`n" }
     foreach ($document in $Documents) { $files["$($Change.Fingerprint)/$document"] = Get-Item -LiteralPath (Get-FullPath $document) }
-    try { Save-SideStoreFiles $Settings.StoreBranch $files @("docs: record the documentation of change $($Change.Fingerprint)", $SkipCi) }
-    catch { Write-Host "##vso[task.logissue type=warning]stesura non salvata sul ramo $($Settings.StoreBranch): $($_.Exception.Message)" }
+    try { Save-SideStoreFiles $Settings.ChangesBranch $files @("docs: record the documentation of change $($Change.Fingerprint)", $SkipCi) }
+    catch {
+        $script:UnsavedChange = "stesura non salvata sul ramo $($Settings.ChangesBranch): $($_.Exception.Message)"
+        Write-Host "##vso[task.logissue type=warning]$script:UnsavedChange"
+    }
 }
 
 function Save-ChangeOutcome($Settings, $Change, [string]$Status, [string[]]$Documents) {
@@ -511,5 +514,8 @@ function Invoke-DocumentationUpdate($Settings) {
     $decisions = Get-Decisions $Settings
     $documents = Get-Documents $Settings $change $decisions
     $result = Write-Update $Settings $client $change $origin $documents (Format-DecisionIndex $decisions)
-    return Complete-Update $Settings $result $origin $change $documents
+    $script:UnsavedChange = ''
+    $outcome = Complete-Update $Settings $result $origin $change $documents
+    if ($script:UnsavedChange) { $outcome.Message += " ($script:UnsavedChange)" }
+    return $outcome
 }

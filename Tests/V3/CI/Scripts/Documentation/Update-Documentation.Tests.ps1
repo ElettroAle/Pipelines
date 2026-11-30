@@ -633,7 +633,7 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
         finally { Remove-UpdateRepository $repository }
     }
 
-    It 'Un ramo delle stesure che non accetta il push non ferma un aggiornamento riuscito' {
+    It 'Un ramo delle stesure che non accetta il push non ferma un aggiornamento riuscito, e l esito lo dice' {
         $repository = New-UpdateRepository -Change $QueueChange
         Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
         $hook = Join-Path $repository.Bare 'hooks/pre-receive'
@@ -641,8 +641,19 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
         try {
             $result = Invoke-Update $repository
             $result.Outcome.Status | Should -Be 'updated'
+            $result.Outcome.Message | Should -Match 'stesura non salvata sul ramo documentation-changes'
             Get-RepositoryFile $repository $Section | Should -Be ($NewStrategy -replace "`r`n", "`n")
             @(Invoke-Git -C $repository.Bare for-each-ref --format='%(refname)') | Should -Be @('refs/heads/main')
+        }
+        finally { Remove-UpdateRepository $repository }
+    }
+
+    It 'Il ramo delle stesure e'' quello che il consumer indica, sotto un prefisso che possiede' {
+        $repository = New-UpdateRepository -Change $QueueChange
+        Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+        try {
+            (Invoke-Update $repository @{ ChangesBranch = 'docs-bot/changes' }).Outcome.Status | Should -Be 'updated'
+            @(Invoke-Git -C $repository.Bare for-each-ref --format='%(refname)') | Should -Be @('refs/heads/docs-bot/changes', 'refs/heads/main')
         }
         finally { Remove-UpdateRepository $repository }
     }
@@ -814,5 +825,11 @@ Describe 'documentation-update.yaml scrive nel checkout (ADR-2232)' {
         $template | Should -Not -Match 'baselineFile|documentationUpdatePaths|documentationUpdateChanged'
         ([regex]::Matches($code, '(?m)^        BASE_BRANCH: \$\{\{ parameters\.baseBranch \}\}$')).Count | Should -Be 2
         ([regex]::Matches($code, '(?m)^        DOCS_UPDATE_CHANGE_FILE: \$\{\{ parameters\.changeFile \}\}$')).Count | Should -Be 2
+    }
+
+    It 'Il ramo delle stesure e'' un parametro, con un default' {
+        $code | Should -Match "(?m)^  - name: changesBranch\n    type: string\n    default: 'documentation-changes'$"
+        ([regex]::Matches($code, '(?m)^        DOCS_UPDATE_CHANGES_BRANCH: \$\{\{ parameters\.changesBranch \}\}$')).Count | Should -Be 2
+        (Get-UpdateSettings).ChangesBranch | Should -Be 'documentation-changes'
     }
 }

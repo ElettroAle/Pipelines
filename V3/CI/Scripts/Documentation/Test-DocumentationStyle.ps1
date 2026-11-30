@@ -37,6 +37,9 @@ $baseBranch = $env:STYLE_BASE_BRANCH -replace '^refs/heads/', '' -replace '^\$\(
 $runTargetBranch = $env:STYLE_RUN_TARGET_BRANCH -replace '^refs/heads/', '' -replace '^\$\(.*\)$', ''
 $findingsFile = $env:STYLE_FINDINGS_FILE -replace '^\$\(.*\)$', ''
 $cacheFile = if ($env:STYLE_CACHE_FILE) { $env:STYLE_CACHE_FILE } else { '.style-judgements' }
+$judgementsBranch = ($env:STYLE_JUDGEMENTS_BRANCH -replace '^refs/heads/', '' -replace '^\$\(.*\)$', '').Trim()
+if (-not $judgementsBranch) { $judgementsBranch = 'style-judgements' }
+$script:UnsavedJudgements = 0
 $runMode = [bool]$baseBranch -and $fixRequested
 
 $SectionFilePattern = '^\d+[_-].+\.md$'
@@ -44,7 +47,6 @@ $JudgeScope = 'giudizio dello stile'
 $CleanTrailer = 'Style-Judge: clean'
 $DoneTrailer = 'Style-Judge-Done'
 $SideBranchPrefix = 'style-judge'
-$JudgementsBranch = 'style-judgements'
 # I commit del giudice non avviano le pipeline con trigger sui rami; la build della PR parte comunque.
 $SkipCi = '[skip ci]'
 $PendingTrailer = 'Style-Judge-Pending'
@@ -1225,10 +1227,16 @@ function Write-JudgementCache([string]$Path, [hashtable]$Entries) {
 # fallita dopo, o la run di un altro ramo con lo stesso testo, riprende correzioni e rilievi senza pagarli di nuovo.
 function Save-RunProgress($Entry, [string]$RelativePath) {
     $record = ConvertTo-Json -InputObject $Entry -Depth 5
-    $files = [ordered]@{ "$($Entry.input).json" = $record; "$($Entry.output).json" = $record }
+    # Un giudizio senza correzioni ha la stessa impronta prima e dopo: un solo file.
+    $files = [ordered]@{}
+    $files["$($Entry.input).json"] = $record
+    $files["$($Entry.output).json"] = $record
     if ($Entry.input -ne $Entry.output) { $files["$($Entry.input)/$RelativePath"] = Get-Item -LiteralPath $RelativePath }
-    try { Save-SideStoreFiles $JudgementsBranch $files @("docs: record the style judgement of $RelativePath", $SkipCi) }
-    catch { Write-Host "##vso[task.logissue type=warning]giudizio di $RelativePath non salvato sul ramo ${JudgementsBranch}: $($_.Exception.Message)" }
+    try { Save-SideStoreFiles $judgementsBranch $files @("docs: record the style judgement of $RelativePath", $SkipCi) }
+    catch {
+        $script:UnsavedJudgements++
+        Write-Host "##vso[task.logissue type=warning]giudizio di $RelativePath non salvato sul ramo ${judgementsBranch}: $($_.Exception.Message)"
+    }
 }
 
 # Il registro del checkout tiene i giudizi di questa run e quelli di prima ancora validi: un file che non e' piu'
@@ -1291,7 +1299,7 @@ function Get-RunStyleIssues {
     $openDecisions = Get-SectionFiles $decisionsDirectory | Where-Object { (Get-DecisionStatus $_.FullName) -notin $ClosedStatuses }
     $reviews += @($openDecisions | ForEach-Object { @{ File = $_; Profile = $decisionProfile } })
 
-    $shared = Update-SideStore $JudgementsBranch
+    $shared = Update-SideStore $judgementsBranch
     $stores = Read-JudgementStores
     $judged = @{}
     $findings = [Collections.Generic.List[string]]::new()
@@ -1321,7 +1329,8 @@ function Get-RunStyleIssues {
         $judged[$relativePath] = $entry
         Get-RunFindingLines $relativePath @($entry.findings) | ForEach-Object { $findings.Add($_) }
     }
-    Write-Host "Giudizio dello stile: $($script:Usage.Requests) richieste, $($script:Usage.Input) token in ingresso, $($script:Usage.Output) in uscita"
+    $unsaved = if ($script:UnsavedJudgements) { "; giudizi non salvati sul ramo ${judgementsBranch}: $($script:UnsavedJudgements)" } else { '' }
+    Write-Host "Giudizio dello stile: $($script:Usage.Requests) richieste, $($script:Usage.Input) token in ingresso, $($script:Usage.Output) in uscita$unsaved"
     Write-JudgementCache $cacheFile (Get-CheckoutJudgements $stores[0].Entries $judged $reviews $glossaryText)
     Write-RunFindings @($findings)
     $script:Tolerated = @($findings)

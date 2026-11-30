@@ -16,9 +16,9 @@
 # le sezioni e le decisioni del checkout nelle righe che differiscono da baseBranch (tutte le sezioni se cambiano le
 # regole della guida o un file di reference), scrive le correzioni validate nel checkout e non pubblica rami di PR.
 # Ogni giudizio (l'impronta SHA-256 del testo, della guida e del contesto prima e dopo le correzioni, i rilievi
-# residui e il testo corretto) va subito sul ramo style-judgements, unico per tutti i rami e indicizzato per
+# residui e il testo corretto) va subito sul ramo judgementsBranch, unico per tutti i rami e indicizzato per
 # impronta; il registro cacheFile del checkout li riporta per file. Un file con l'impronta di un giudizio registrato
-# nel checkout, sul ramo style-judgements o nel ramo targetBranch riprende correzioni e rilievi senza chiamare il
+# nel checkout, sul ramo judgementsBranch o nel ramo targetBranch riprende correzioni e rilievi senza chiamare il
 # modello: una run fallita, una run che non cambia nulla e la run di un altro ramo con lo stesso testo non pagano di
 # nuovo. I rilievi che restano dopo l'ultimo giro vanno in findingsFile, in Markdown, uno per riga con il
 # file e la regola, per la descrizione della PR (descriptionFile di azureRepos-pull-request.yaml): il passo non
@@ -62,6 +62,9 @@
 #   targetBranch       → ramo della PR della run, con baseBranch (default: baseBranch)
 #   findingsFile       → file dei rilievi residui, con baseBranch (default: $(Agent.TempDirectory)/style-findings.md)
 #   cacheFile          → registro dei giudizi nel documento, con baseBranch (default: .style-judgements)
+#   judgementsBranch   → ramo dei giudizi condiviso da tutte le run, con baseBranch, sotto un prefisso di rami che
+#                        l'identita' della build puo' creare; un push respinto resta un avviso, contato nel
+#                        riepilogo del passo (default: style-judgements)
 #   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
 #
 # ─────────────────────────────────────────────────────────────────────────────
@@ -153,6 +156,10 @@ parameters:
     type: string
     default: '.style-judgements'
 
+  - name: judgementsBranch
+    type: string
+    default: 'style-judgements'
+
   - name: templatesDirectory
     type: string
     default: '$(Pipeline.Workspace)/pipeline-templates'
@@ -196,6 +203,7 @@ steps:
         STYLE_RUN_TARGET_BRANCH: ${{ coalesce(parameters.targetBranch, parameters.baseBranch) }}
         STYLE_FINDINGS_FILE: ${{ parameters.findingsFile }}
         STYLE_CACHE_FILE: ${{ parameters.cacheFile }}
+        STYLE_JUDGEMENTS_BRANCH: ${{ parameters.judgementsBranch }}
 
   - ${{ if and(ne(parameters.mode, 'off'), eq(parameters.provider, 'anthropic')) }}:
     - task: PowerShell@2
@@ -229,4 +237,5 @@ steps:
         STYLE_RUN_TARGET_BRANCH: ${{ coalesce(parameters.targetBranch, parameters.baseBranch) }}
         STYLE_FINDINGS_FILE: ${{ parameters.findingsFile }}
         STYLE_CACHE_FILE: ${{ parameters.cacheFile }}
+        STYLE_JUDGEMENTS_BRANCH: ${{ parameters.judgementsBranch }}
         ANTHROPIC_API_KEY: ${{ parameters.anthropicApiKey }}

@@ -9,7 +9,7 @@
 # fino a maxDrafts stesure. Il passo non apre PR ne' rami: scrive nel checkout, e la PR della run, aperta dal
 # consumer con azureRepos-pull-request.yaml dopo l'ultimo passo, porta i documenti e changeFile. changeFile registra
 # l'impronta SHA-256 del cambiamento documentato e i documenti scritti. Lo stesso esito, con i documenti scritti, va
-# subito sul ramo documentation-changes, unico per tutti i rami, sotto l'impronta del cambiamento: se quel ramo o
+# subito sul ramo changesBranch, unico per tutti i rami, sotto l'impronta del cambiamento: se quel ramo o
 # changeFile del ramo targetBranch portano la stessa impronta, il passo riprende esito e documenti senza chiamare il
 # modello, anche se la run che li ha pagati e' fallita prima della PR. Esiti:
 #   - stesura accettata: i documenti riscritti e changeFile restano nel checkout;
@@ -23,8 +23,9 @@
 # commit di originDirectory. Con provider foundry l'accesso al modello passa dalla service connection con un token
 # Entra ID (AzureCLI@2); con provider anthropic il passo e' un PowerShell@2 senza service connection e la chiave e'
 # una variabile segreta del consumer, mappata in ANTHROPIC_API_KEY. Il checkout deve partire da baseBranch.
-# L'identita' della build deve leggere il repository del documento, creare e modificare work item e scrivere il ramo
-# documentation-changes. La lingua delle
+# L'identita' della build deve leggere il repository del documento, creare e modificare work item e creare e
+# scrivere il ramo changesBranch: il consumer lo nomina sotto un prefisso di rami che l'identita' puo' creare. Un
+# push respinto lascia la stesura solo nel checkout, con un avviso e la nota nell'esito del passo. La lingua delle
 # voci delle versioni segue DOCUMENT_LANGUAGE (document-language.yaml). Le verifiche dei diagrammi richiedono Java
 # 17 e Node.js. Dopo la promozione della bozza (documentation-promote.yaml) il passo non gira.
 #
@@ -50,6 +51,7 @@
 #                        <docsDirectory>/c4/generated)
 #   changeFile         → file con l'impronta del cambiamento documentato e i documenti scritti
 #                        (default: .documentation-change)
+#   changesBranch      → ramo delle stesure pagate, condiviso da tutte le run (default: documentation-changes)
 #   verifications      → script di verifica, relativi a V3/CI/Scripts (default: corpus degli ADR, arc42,
 #                        documentazione, diagrammi Mermaid e flussi)
 #   language           → lingua del template arc42, per Test-Arc42Document.ps1 [REQUIRED con quella verifica]
@@ -119,6 +121,10 @@ parameters:
   - name: changeFile
     type: string
     default: '.documentation-change'
+
+  - name: changesBranch
+    type: string
+    default: 'documentation-changes'
 
   - name: verifications
     type: object
@@ -197,6 +203,7 @@ steps:
         DOCS_UPDATE_GUIDES: ${{ join(';', parameters.guides) }}
         DOCS_UPDATE_CHANGE_PATHS: ${{ join(';', parameters.changePaths) }}
         DOCS_UPDATE_CHANGE_FILE: ${{ parameters.changeFile }}
+        DOCS_UPDATE_CHANGES_BRANCH: ${{ parameters.changesBranch }}
         DOCS_UPDATE_VERIFICATIONS: ${{ join(';', parameters.verifications) }}
         DOCS_UPDATE_MAX_DRAFTS: ${{ parameters.maxDrafts }}
         DOCS_UPDATE_ORIGIN_DIRECTORY: ${{ parameters.originDirectory }}
@@ -229,6 +236,7 @@ steps:
         DOCS_UPDATE_GUIDES: ${{ join(';', parameters.guides) }}
         DOCS_UPDATE_CHANGE_PATHS: ${{ join(';', parameters.changePaths) }}
         DOCS_UPDATE_CHANGE_FILE: ${{ parameters.changeFile }}
+        DOCS_UPDATE_CHANGES_BRANCH: ${{ parameters.changesBranch }}
         DOCS_UPDATE_VERIFICATIONS: ${{ join(';', parameters.verifications) }}
         DOCS_UPDATE_MAX_DRAFTS: ${{ parameters.maxDrafts }}
         DOCS_UPDATE_ORIGIN_DIRECTORY: ${{ parameters.originDirectory }}
