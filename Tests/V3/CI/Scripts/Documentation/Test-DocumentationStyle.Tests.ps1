@@ -88,6 +88,11 @@ BeforeAll {
             }
             $count++
             [IO.File]::WriteAllText((Join-Path $State "request-$count.json"), $body)
+            $hook = Join-Path $State 'on-request.ps1'
+            if (Test-Path $hook) {
+                & $hook
+                Remove-Item $hook
+            }
             $route = @{ path = $context.Request.Url.AbsolutePath; apiKey = $context.Request.Headers['x-api-key']; version = $context.Request.Headers['anthropic-version']; authorization = $context.Request.Headers['Authorization'] }
             [IO.File]::WriteAllText((Join-Path $State "route-$count.json"), ($route | ConvertTo-Json -Compress))
             $anthropic = $context.Request.Url.AbsolutePath -eq '/v1/messages'
@@ -1791,12 +1796,15 @@ Describe "Giudizio dello stile nella run del documento (ADR-2234)" {
             "$(Invoke-Git -C $repository.Root log -1 --format=%s)".Trim() | Should -Be 'base'
         }
 
-        It "Nessun ramo di PR si pubblica: solo il ramo di appoggio della run, con il file e il registro" {
-            Get-OriginBranches $repository | Should -Be @('refs/heads/main', 'refs/heads/style-judge/run-staging')
-            (Invoke-Git -C $repository.Bare show 'style-judge/run-staging:docs/architecture/02-vincoli.md') -join "`n" | Should -BeLike '*I dati restano in Italia.*'
-            $side = (Invoke-Git -C $repository.Bare show 'style-judge/run-staging:.style-judgements') -join "`n" | ConvertFrom-Json -AsHashtable
-            $side['docs/architecture/02-vincoli.md'].output | Should -Match '^[0-9a-f]{64}$'
-            Invoke-Git -C $repository.Bare log -1 --format=%B style-judge/run-staging | Should -Contain '[skip ci]'
+        It "Nessun ramo di PR si pubblica: solo il ramo dei giudizi di tutti i rami, indicizzato per impronta" {
+            Get-OriginBranches $repository | Should -Be @('refs/heads/main', 'refs/heads/style-judgements')
+            $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
+            $entry.output | Should -Match '^[0-9a-f]{64}$'
+            foreach ($fingerprint in $entry.input, $entry.output) {
+                ((Invoke-Git -C $repository.Bare show "style-judgements:$fingerprint.json") -join "`n" | ConvertFrom-Json).output | Should -Be $entry.output
+            }
+            (Invoke-Git -C $repository.Bare show "style-judgements:$($entry.input)/docs/architecture/02-vincoli.md") -join "`n" | Should -BeLike '*I dati restano in Italia.*'
+            Invoke-Git -C $repository.Bare log -1 --format=%B style-judgements | Should -Contain '[skip ci]'
         }
 
         It "Il registro dei giudizi resta nel checkout per la PR della run" {
@@ -1826,6 +1834,21 @@ Describe "Giudizio dello stile nella run del documento (ADR-2234)" {
             }
         }
 
+        Context "La run di un altro ramo con lo stesso testo" {
+            BeforeAll {
+                New-RunCheckout $repository $Filled
+                Reset-Stub
+                $main = Invoke-RunStyleCheck $repository @{ STYLE_RUN_TARGET_BRANCH = 'main' }
+            }
+
+            It "Riprende i giudizi pagati dalla run di staging senza chiamare il modello" {
+                @(Get-StubRequests).Count | Should -Be 0
+                [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md')) | Should -BeLike '*I dati restano in Italia.*'
+                $main.ExitCode | Should -Be 0 -Because $main.Output
+                Get-OriginBranches $repository | Should -Be @('refs/heads/main', 'refs/heads/style-judgements')
+            }
+        }
+
         Context "Una run che non cambia il testo giudicato" {
             BeforeAll {
                 Reset-Stub
@@ -1851,7 +1874,7 @@ Describe "Giudizio dello stile nella run del documento (ADR-2234)" {
                 Invoke-Git add -A | Out-Null
                 Invoke-Git commit -q -m 'docs: document of staging' | Out-Null
                 Invoke-Git push -q origin staging | Out-Null
-                Invoke-Git push -q origin --delete style-judge/run-staging | Out-Null
+                Invoke-Git push -q origin --delete style-judgements | Out-Null
             }
             finally { Pop-Location }
             New-RunCheckout $repository $Filled
@@ -1862,6 +1885,36 @@ Describe "Giudizio dello stile nella run del documento (ADR-2234)" {
             $again.ExitCode | Should -Be 0 -Because $again.Output
         }
         finally { Remove-RunRepository $repository }
+    }
+
+    It "Due run che scrivono insieme sul ramo dei giudizi non perdono voci" {
+        Reset-Stub
+        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+        $repository = New-RunRepository $Filled
+        $other = Join-Path ([IO.Path]::GetTempPath()) "pester-style-run-other-$(New-Guid)"
+        try {
+            $hook = @"
+`$ErrorActionPreference = 'Stop'
+git init -q -b giudizi '$other'
+Set-Content -NoNewline -Path '$other/altra-run.json' -Value '{}'
+git -C '$other' add -A
+git -C '$other' -c user.name=altra -c user.email=altra@run commit -q -m 'altra run'
+git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
+"@
+            [IO.File]::WriteAllText((Join-Path $StubState 'on-request.ps1'), $hook)
+            $res = Invoke-RunStyleCheck $repository
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            Test-Path (Join-Path $StubState 'on-request.ps1') | Should -BeFalse -Because 'la seconda run ha scritto mentre il modello giudicava'
+            $files = @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements)
+            $files | Should -Contain 'altra-run.json'
+            $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
+            $files | Should -Contain "$($entry.output).json"
+            $files | Should -Contain "$($entry.input)/docs/architecture/02-vincoli.md"
+        }
+        finally {
+            Remove-RunRepository $repository
+            Remove-Item -Recurse -Force $other -ErrorAction SilentlyContinue
+        }
     }
 
     It "Un ramo di base assente dall'origin ferma il passo nominandolo" {

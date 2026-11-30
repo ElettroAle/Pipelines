@@ -13,6 +13,7 @@
 
 . "$PSScriptRoot/../Common/VerificationGate.ps1"
 . "$PSScriptRoot/../Common/MarkdownText.ps1"
+. "$PSScriptRoot/../Common/SideBranchStore.ps1"
 . "$PSScriptRoot/../LanguageModel/LanguageModel.ps1"
 
 $docsDirectory = if ($env:DOCS_DIRECTORY) { $env:DOCS_DIRECTORY } else { 'docs/architecture' }
@@ -43,6 +44,7 @@ $JudgeScope = 'giudizio dello stile'
 $CleanTrailer = 'Style-Judge: clean'
 $DoneTrailer = 'Style-Judge-Done'
 $SideBranchPrefix = 'style-judge'
+$JudgementsBranch = 'style-judgements'
 # I commit del giudice non avviano le pipeline con trigger sui rami; la build della PR parte comunque.
 $SkipCi = '[skip ci]'
 $PendingTrailer = 'Style-Judge-Pending'
@@ -1164,17 +1166,28 @@ function Read-BranchJudgements([string]$Reference) {
     return ConvertFrom-JudgementCache ((Invoke-RunGit show "${Reference}:$cacheFile") -join "`n")
 }
 
-# I giudizi gia' pagati stanno nel checkout, sul ramo di appoggio della run (una run fallita) e nel ramo di
-# destinazione (una run gia' integrata): ognuno porta per file l'impronta prima e dopo le correzioni e i rilievi
-# residui.
-function Read-JudgementStores([string]$Side) {
-    $sideReference = Get-RunBranchReference $Side
+# I giudizi gia' pagati stanno nel checkout e nel ramo di destinazione (una run gia' integrata), per file con
+# l'impronta prima e dopo le correzioni e i rilievi residui, e nel ramo dei giudizi di tutte le run.
+function Read-JudgementStores {
     $targetReference = Get-RunBranchReference $runTargetBranch
     return @(
         @{ Reference = $null; Entries = Read-CheckoutJudgements }
-        @{ Reference = $sideReference; Entries = Read-BranchJudgements $sideReference }
         @{ Reference = $targetReference; Entries = Read-BranchJudgements $targetReference }
     )
+}
+
+# Il ramo dei giudizi li indicizza per impronta, non per ramo: la run di main ritrova quelli pagati dalla run di
+# staging sullo stesso testo, con le stesse regole e lo stesso contesto.
+function Find-SharedJudgement([string]$Reference, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$Glossary) {
+    $entry = Read-SideStoreJson $Reference "$Fingerprint.json"
+    if (-not $entry) { return $null }
+    if ($entry.output -eq $Fingerprint) { return $entry }
+    if ($entry.input -ne $Fingerprint -or -not (Test-SideStoreFile $Reference "$Fingerprint/$RelativePath")) { return $null }
+    $original = [IO.File]::ReadAllText($RelativePath)
+    Restore-SideStoreFile $Reference $Fingerprint $RelativePath
+    if ((Get-JudgementFingerprint $RelativePath $Profile $Glossary) -eq $entry.output) { return $entry }
+    [IO.File]::WriteAllText($RelativePath, $original)
+    return $null
 }
 
 # Un file uguale al testo che un giudizio ha lasciato riprende i rilievi di quel giudizio; un file uguale al testo
@@ -1208,36 +1221,14 @@ function Write-JudgementCache([string]$Path, [hashtable]$Entries) {
     [IO.File]::WriteAllText([IO.Path]::GetFullPath($Path, (Get-Location).Path), (ConvertTo-Json -InputObject $ordered -Depth 5) + "`n")
 }
 
-# Ogni file giudicato va subito sul ramo di appoggio della run, con il registro dei giudizi: se la run fallisce
-# dopo, la successiva ritrova le correzioni e i rilievi senza pagarli di nuovo.
-function Save-RunProgress([string]$Side, [hashtable]$Entries, [string]$RelativePath) {
-    $worktree = Join-Path ([IO.Path]::GetTempPath()) "style-judge-run-$(New-Guid)"
-    try {
-        $start = Get-RunBranchReference $Side
-        if (-not $start) { $start = 'HEAD' }
-        Invoke-RunGit worktree add -q --detach $worktree $start | Out-Null
-        $sideEntries = Read-BranchJudgements $(if ($start -eq 'HEAD') { $null } else { $start })
-        foreach ($key in $Entries.Keys) { $sideEntries[$key] = $Entries[$key] }
-        Write-JudgementCache (Join-Path $worktree $cacheFile) $sideEntries
-        $destination = Join-Path $worktree $RelativePath
-        New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
-        Copy-Item -Force $RelativePath $destination
-        $name = if ($env:BUILD_REQUESTEDFOR) { $env:BUILD_REQUESTEDFOR } else { 'Pipeline' }
-        $email = if ($env:BUILD_REQUESTEDFOREMAIL) { $env:BUILD_REQUESTEDFOREMAIL } else { 'pipeline@noreply.local' }
-        Invoke-RunGit -C $worktree add -A -- $cacheFile $RelativePath | Out-Null
-        Invoke-RunGit -C $worktree -c "user.name=$name" -c "user.email=$email" commit -q --allow-empty -m "docs: record the style judgement of $RelativePath" -m $SkipCi | Out-Null
-        Invoke-RunGit -C $worktree push -q origin "HEAD:refs/heads/$Side" | Out-Null
-    }
-    catch { Write-Host "##vso[task.logissue type=warning]avanzamento del giudizio di $RelativePath non salvato sul ramo ${Side}: $($_.Exception.Message)" }
-    finally {
-        git worktree remove --force $worktree 2>&1 | Out-Null
-        $global:LASTEXITCODE = 0
-    }
-}
-
-function Get-RunSideBranch {
-    $target = if ($runTargetBranch) { $runTargetBranch } else { $baseBranch }
-    return "$SideBranchPrefix/run-$target"
+# Ogni file giudicato va subito nel ramo dei giudizi, sotto l'impronta del testo prima e dopo le correzioni: una run
+# fallita dopo, o la run di un altro ramo con lo stesso testo, riprende correzioni e rilievi senza pagarli di nuovo.
+function Save-RunProgress($Entry, [string]$RelativePath) {
+    $record = ConvertTo-Json -InputObject $Entry -Depth 5
+    $files = [ordered]@{ "$($Entry.input).json" = $record; "$($Entry.output).json" = $record }
+    if ($Entry.input -ne $Entry.output) { $files["$($Entry.input)/$RelativePath"] = Get-Item -LiteralPath $RelativePath }
+    try { Save-SideStoreFiles $JudgementsBranch $files @("docs: record the style judgement of $RelativePath", $SkipCi) }
+    catch { Write-Host "##vso[task.logissue type=warning]giudizio di $RelativePath non salvato sul ramo ${JudgementsBranch}: $($_.Exception.Message)" }
 }
 
 # Il registro del checkout tiene i giudizi di questa run e quelli di prima ancora validi: un file che non e' piu'
@@ -1300,8 +1291,8 @@ function Get-RunStyleIssues {
     $openDecisions = Get-SectionFiles $decisionsDirectory | Where-Object { (Get-DecisionStatus $_.FullName) -notin $ClosedStatuses }
     $reviews += @($openDecisions | ForEach-Object { @{ File = $_; Profile = $decisionProfile } })
 
-    $side = Get-RunSideBranch
-    $stores = Read-JudgementStores $side
+    $shared = Update-SideStore $JudgementsBranch
+    $stores = Read-JudgementStores
     $judged = @{}
     $findings = [Collections.Generic.List[string]]::new()
     Save-RunCheckout
@@ -1311,7 +1302,8 @@ function Get-RunStyleIssues {
         $fileScope = Get-FileScope $scope $relativePath $review.Profile
         if (-not $fileScope.All -and -not $fileScope.Lines) { continue }
         $fingerprint = Get-JudgementFingerprint $relativePath $review.Profile $glossaryText
-        $entry = Find-CachedJudgement $stores $relativePath $fingerprint $review.Profile $glossaryText
+        $entry = Find-SharedJudgement $shared $relativePath $fingerprint $review.Profile $glossaryText
+        if (-not $entry) { $entry = Find-CachedJudgement $stores $relativePath $fingerprint $review.Profile $glossaryText }
         if ($entry) {
             Write-Host "${relativePath}: giudizio ripreso senza modello"
             Save-RunCheckout
@@ -1324,8 +1316,7 @@ function Get-RunStyleIssues {
                 Undo-Corrections
                 return New-Issue $JudgeScope 'verifica non eseguita' "$($review.File.Name): $($_.Exception.Message)"
             }
-            $judged[$relativePath] = $entry
-            Save-RunProgress $side $judged $relativePath
+            Save-RunProgress $entry $relativePath
         }
         $judged[$relativePath] = $entry
         Get-RunFindingLines $relativePath @($entry.findings) | ForEach-Object { $findings.Add($_) }

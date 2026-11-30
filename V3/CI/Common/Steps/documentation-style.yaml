@@ -15,11 +15,12 @@
 # Con baseBranch e modalita' fix il passo gira nella run che scrive il documento, prima della PR della run: giudica
 # le sezioni e le decisioni del checkout nelle righe che differiscono da baseBranch (tutte le sezioni se cambiano le
 # regole della guida o un file di reference), scrive le correzioni validate nel checkout e non pubblica rami di PR.
-# Ogni file giudicato va con il registro dei giudizi (cacheFile: per file l'impronta SHA-256 del testo, della guida e
-# del contesto prima e dopo le correzioni, e i rilievi residui) sul ramo di appoggio style-judge/run-<targetBranch>:
-# un file con l'impronta di un giudizio registrato nel checkout, sul ramo di appoggio o nel ramo targetBranch
-# riprende correzioni e rilievi senza chiamare il modello, cosi' una run fallita o una run che non cambia nulla non
-# paga di nuovo. I rilievi che restano dopo l'ultimo giro vanno in findingsFile, in Markdown, uno per riga con il
+# Ogni giudizio (l'impronta SHA-256 del testo, della guida e del contesto prima e dopo le correzioni, i rilievi
+# residui e il testo corretto) va subito sul ramo style-judgements, unico per tutti i rami e indicizzato per
+# impronta; il registro cacheFile del checkout li riporta per file. Un file con l'impronta di un giudizio registrato
+# nel checkout, sul ramo style-judgements o nel ramo targetBranch riprende correzioni e rilievi senza chiamare il
+# modello: una run fallita, una run che non cambia nulla e la run di un altro ramo con lo stesso testo non pagano di
+# nuovo. I rilievi che restano dopo l'ultimo giro vanno in findingsFile, in Markdown, uno per riga con il
 # file e la regola, per la descrizione della PR (descriptionFile di azureRepos-pull-request.yaml): il passo non
 # fallisce per quelli. Un modello non disponibile resta un errore del passo. L'identita' della build deve poter
 # contribuire al repository e creare rami. Senza baseBranch il passo resta quello del controllo di qualita'.
