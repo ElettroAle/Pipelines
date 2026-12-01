@@ -1200,3 +1200,126 @@ Describe 'Export-C4CodeModel.ps1 sugli ambienti di deployment' {
         $english.Generated['deployment/contoso.infrastructure.dsl'] | Should -Match 'deploymentEnvironment "prod network"'
     }
 }
+
+Describe "Funzionalità: Ogni nodo di deployment ha una descrizione, anche senza contenuto né relazioni" {
+    BeforeAll {
+        function Get-FallbackNodeText([string]$Dsl, [string]$Name) {
+            $match = [regex]::Match(($Dsl -replace "`r`n", "`n"), "= (?:deploymentNode|infrastructureNode) `"$([regex]::Escape($Name))`" `"(?<text>[^`"]*)`"")
+            if (-not $match.Success) { throw "nodo $Name assente" }
+            return $match.Groups['text'].Value
+        }
+
+        function New-FallbackNode([string]$Id, [string]$Name, [string]$Kind, [string]$Module, $Children = @(), $Instances = @()) {
+            return [ordered]@{ id = $Id; name = $Name; technology = 'T'; element = 'deploymentNode'; kind = $Kind; module = $Module; resourceGroup = 'rg-app'; azureName = $Name; children = @($Children); instances = @($Instances) }
+        }
+
+        # Nel gruppo dell'applicazione la risorsa del Worker, che lo ospita, e una Function App che non ospita
+        # nessun container del modello e non riceve richieste.
+        function New-FallbackFragments {
+            $fragments = New-ContainerFragments
+            $worker = New-FallbackNode 'x_site' 'func-worker' 'application' 'App' @() @([ordered]@{ container = 'contoso_shop_ai_worker'; kind = 'application'; resourceGroup = 'rg-app'; module = 'App'; azureName = 'func-worker' })
+            $idle = New-FallbackNode 'x_idle' 'func-acmebot' 'application' 'Certificates'
+            $group = New-FallbackNode 'x_rg_app' 'rg-app' 'resourceGroup' 'App' @($worker, $idle)
+            $region = New-FallbackNode 'x_region' 'westeurope' 'region' 'azure' @($group)
+            $fragments['contoso.infrastructure.deployment.json'] = [ordered]@{
+                containers = @(); relationships = @(); deployment = @([ordered]@{ name = 'prod'; kind = 'allocation'; nodes = @($region) })
+            } | ConvertTo-Json -Depth 12
+            return $fragments
+        }
+
+        # Gli elementi generati senza descrizione, come li cerca il controllo del modello nel workspace del documento.
+        function Get-UndescribedElements($Generation) {
+            $dir = Join-Path ([IO.Path]::GetTempPath()) "pester-c4-fallback-dsl-$(New-Guid)"
+            try {
+                Write-SourceFiles $dir ([ordered]@{
+                        'generated/containers/contoso.infrastructure.dsl'       = $Generation.Generated['containers/contoso.infrastructure.dsl']
+                        'generated/deployment/contoso.infrastructure.dsl'       = $Generation.Generated['deployment/contoso.infrastructure.dsl']
+                        'generated/deployment-views/contoso.infrastructure.dsl' = $Generation.Generated['deployment-views/contoso.infrastructure.dsl']
+                        'workspace.dsl'                                         = "workspace {`n    model {`n        sistema = softwareSystem `"Contoso.Shop`" {`n            contoso_shop_ai_api = container `"Api`"`n            contoso_shop_ai_worker = container `"Worker`"`n            !include generated/containers`n        }`n        !include generated/deployment`n    }`n    views {`n        !include generated/deployment-views`n    }`n}`n"
+                    })
+                $export = Export-StructurizrWorkspace (Join-Path $dir 'workspace.dsl')
+                if ($export.Error) { throw $export.Error }
+                $nodes = [System.Collections.Generic.List[object]]::new()
+                $pending = [System.Collections.Generic.Queue[object]]::new()
+                @($export.Workspace.model.deploymentNodes) | Where-Object { $_ } | ForEach-Object { $pending.Enqueue($_) }
+                while ($pending.Count) {
+                    $node = $pending.Dequeue()
+                    $nodes.Add($node)
+                    @($node.children) + @($node.infrastructureNodes) | Where-Object { $_ } | ForEach-Object { $pending.Enqueue($_) }
+                }
+                return @($nodes | Where-Object { ("$($_.tags)" -split ',') -contains 'Generato' -and -not $_.description } | ForEach-Object name)
+            }
+            finally { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+        }
+
+        function Invoke-FallbackExport([string]$Language = '', [string]$Script = 'C4/Export-C4CodeModel.ps1') {
+            return Invoke-C4Steps ([ordered]@{ 'source/README.md' = "# x`n" }) 'Contoso.Infrastructure' @($Script) 'write' (New-FallbackFragments) @{ GATE_MODE = 'enforce'; DOCUMENT_LANGUAGE = $Language }
+        }
+    }
+
+    Context "Scenario: un nodo senza contenuto né relazioni riceve la frase di ripiego della lingua" {
+        BeforeAll {
+            $italian = Invoke-FallbackExport
+            $english = Invoke-FallbackExport 'EN'
+        }
+
+        It "Allora la run non fallisce per un elemento generato senza descrizione" {
+            $italian.ExitCode | Should -Be 0 -Because $italian.Output
+            Get-UndescribedElements $italian | Should -BeNullOrEmpty
+        }
+
+        It "E la descrizione del nodo è la frase di ripiego, con i moduli che lo dichiarano" {
+            Get-FallbackNodeText $italian.Generated['deployment/contoso.infrastructure.dsl'] 'func-acmebot' | Should -Be 'Dichiarato nel modulo Certificates.'
+        }
+
+        It "E in inglese la frase di ripiego è quella della lingua" {
+            $english.ExitCode | Should -Be 0 -Because $english.Output
+            Get-FallbackNodeText $english.Generated['deployment/contoso.infrastructure.dsl'] 'func-acmebot' | Should -Be 'Declared in the module Certificates.'
+        }
+
+        It "E ogni nodo di deployment generato ha una descrizione" {
+            $nodes = [regex]::Matches(($italian.Generated['deployment/contoso.infrastructure.dsl'] -replace "`r`n", "`n"), '= (?:deploymentNode|infrastructureNode) "(?<name>[^"]*)" "(?<text>[^"]*)"')
+            $nodes.Count | Should -Be 4
+            foreach ($node in $nodes) { $node.Groups['text'].Value | Should -Not -BeNullOrEmpty -Because $node.Groups['name'].Value }
+        }
+    }
+
+    Context "Scenario: un nodo descritto dalle frasi del suo livello non riceve la frase di ripiego" {
+        BeforeAll { $generation = Invoke-FallbackExport }
+
+        It "Allora la descrizione resta quella delle frasi del livello" {
+            $generation.ExitCode | Should -Be 0 -Because $generation.Output
+            Get-FallbackNodeText $generation.Generated['deployment/contoso.infrastructure.dsl'] 'func-worker' | Should -Be 'Ospita Worker.'
+        }
+    }
+
+    Context "Scenario: una lingua senza la frase di ripiego dei nodi è un problema del modello" {
+        BeforeAll {
+            $scripts = Join-Path ([IO.Path]::GetTempPath()) "pester-c4-fallback-$(New-Guid)"
+            foreach ($folder in 'C4', 'Common') { Copy-Item -Recurse (Join-Path $C4ScriptsDirectory $folder) (Join-Path $scripts $folder) }
+            $language = Join-Path $scripts 'Common/Languages/IT.psd1'
+            $content = [IO.File]::ReadAllText($language) -replace '(?ms)^ *NodeFallbackDescription = @\(.*?^ *\)\r?\n', ''
+            [IO.File]::WriteAllText($language, $content)
+            $stopped = Invoke-FallbackExport '' (Join-Path $scripts 'C4/Export-C4CodeModel.ps1')
+        }
+        AfterAll { Remove-Item -Recurse -Force $scripts -ErrorAction SilentlyContinue }
+
+        It "Allora l'esportazione si ferma nominando la lingua" {
+            $stopped.ExitCode | Should -Not -Be 0
+            $stopped.Output | Should -Match 'lingua senza frase di ripiego dei nodi \(it\)'
+        }
+
+        It "E non scrive gli ambienti di deployment" {
+            $stopped.Generated.Keys | Should -Not -Contain 'deployment/contoso.infrastructure.dsl'
+        }
+    }
+
+    Context "Ogni lingua dichiara la frase di ripiego dei nodi" {
+        It "Il file della lingua <_> ha la frase di ripiego con l'elenco dei moduli" -ForEach @('IT', 'EN') {
+            $fallback = @((Import-PowerShellDataFile "$PSScriptRoot/../../../../../V3/CI/Scripts/Common/Languages/$_.psd1").NodeFallbackDescription)
+            $fallback.Count | Should -Be 1
+            $fallback[0].Text | Should -Match '\{0\}'
+            @($fallback[0].Lists) | Should -Be @('Modules')
+        }
+    }
+}

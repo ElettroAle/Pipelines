@@ -7,9 +7,13 @@
 # del modello, validate e rigiudicate in giri limitati, tornano sul ramo della PR un file alla volta.
 # STYLE_REFERENCE elenca i file che descrivono il sistema, per esempio un modello generato: il modello li
 # riceve come contesto per le regole che li citano, e una PR che li cambia fa rigiudicare tutte le sezioni.
+# Con STYLE_BASE_BRANCH e STYLE_FIX il giudizio gira nella run che scrive il documento: giudica cio' che differisce
+# dal ramo di base, corregge nel checkout, riprende senza modello i file con l'impronta di un giudizio gia' pagato e
+# scrive i rilievi residui in STYLE_FINDINGS_FILE per la descrizione della PR, senza fallire per quelli.
 
 . "$PSScriptRoot/../Common/VerificationGate.ps1"
 . "$PSScriptRoot/../Common/MarkdownText.ps1"
+. "$PSScriptRoot/../Common/SideBranchStore.ps1"
 . "$PSScriptRoot/../LanguageModel/LanguageModel.ps1"
 
 $docsDirectory = if ($env:DOCS_DIRECTORY) { $env:DOCS_DIRECTORY } else { 'docs/architecture' }
@@ -29,6 +33,14 @@ $maxFindings = if ("$env:STYLE_MAX_FINDINGS" -match '^-?\d+$') { [int]$env:STYLE
 $maximumWords = [int]$env:READABILITY_MAX_WORDS
 $abbreviations = @("$env:READABILITY_ABBREVIATIONS" -split ';' | ForEach-Object Trim | Where-Object { $_ })
 $referencePaths = @("$env:STYLE_REFERENCE" -split ';' | ForEach-Object { ($_.Trim() -replace '\\', '/').TrimEnd('/') } | Where-Object { $_ })
+$baseBranch = $env:STYLE_BASE_BRANCH -replace '^refs/heads/', '' -replace '^\$\(.*\)$', ''
+$runTargetBranch = $env:STYLE_RUN_TARGET_BRANCH -replace '^refs/heads/', '' -replace '^\$\(.*\)$', ''
+$findingsFile = $env:STYLE_FINDINGS_FILE -replace '^\$\(.*\)$', ''
+$cacheFile = if ($env:STYLE_CACHE_FILE) { $env:STYLE_CACHE_FILE } else { '.style-judgements' }
+$judgementsBranch = ($env:STYLE_JUDGEMENTS_BRANCH -replace '^refs/heads/', '' -replace '^\$\(.*\)$', '').Trim()
+if (-not $judgementsBranch) { $judgementsBranch = 'style-judgements' }
+$script:UnsavedJudgements = 0
+$runMode = [bool]$baseBranch -and $fixRequested
 
 $SectionFilePattern = '^\d+[_-].+\.md$'
 $JudgeScope = 'giudizio dello stile'
@@ -1067,6 +1079,266 @@ function Publish-FileJudgement($Publisher, [string]$RelativePath, [string[]]$Pen
     return @{ Issue = $issue; Stop = [bool]$issue }
 }
 
+#region Run del documento: giudizio dei file cambiati rispetto al ramo di base
+
+function Get-RunGitAuthorization {
+    if ($env:SYSTEM_ACCESSTOKEN) { return @('-c', "http.extraheader=AUTHORIZATION: bearer $env:SYSTEM_ACCESSTOKEN") }
+    return @()
+}
+
+function Invoke-RunGit {
+    $authorization = Get-RunGitAuthorization
+    $output = git @authorization @args 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' '): $output" }
+    return @($output | ForEach-Object { "$_" })
+}
+
+# Il riferimento del ramo dell'origin, o niente se il ramo non esiste ancora.
+function Get-RunBranchReference([string]$Branch) {
+    if (-not $Branch -or -not "$(Invoke-RunGit ls-remote origin "refs/heads/$Branch")".Trim()) { return $null }
+    Invoke-RunGit fetch -q origin "+refs/heads/${Branch}:refs/remotes/origin/$Branch" | Out-Null
+    return "refs/remotes/origin/$Branch"
+}
+
+# I passi precedenti della run hanno scritto file non salvati, anche nuovi: un indice a parte li confronta con il
+# ramo di base senza toccare l'indice del checkout.
+function Get-RunChangedLines([string]$Base) {
+    $index = [IO.Path]::GetTempFileName()
+    $previous = $env:GIT_INDEX_FILE
+    try {
+        $env:GIT_INDEX_FILE = $index
+        Invoke-RunGit read-tree HEAD | Out-Null
+        $paths = @($docsDirectory, $decisionsDirectory, $guidePath) + $referencePaths | Where-Object { Test-Path $_ }
+        Invoke-RunGit add -A -- @paths | Out-Null
+        return Get-ChangedLines @('--cached', $Base)
+    }
+    finally {
+        $env:GIT_INDEX_FILE = $previous
+        Remove-Item $index -ErrorAction SilentlyContinue
+    }
+}
+
+# Nella run si giudicano le righe che differiscono dal ramo di base, e tutte le sezioni se cambiano le regole della
+# guida o i file di riferimento: lo stesso ambito di una PR al suo primo giudizio.
+function Get-RunScope {
+    $base = Get-RunBranchReference $baseBranch
+    if (-not $base) { throw "ramo di base $baseBranch assente dall'origin" }
+    return @{
+        PullRequest = $true
+        Base        = Get-RunChangedLines $base
+        MergeBase   = $base
+        RulesAt     = @{}
+        Judgements  = @()
+        Since       = @{}
+        Guide       = ConvertTo-RepositoryPath (Resolve-Path $guidePath).Path
+    }
+}
+
+function Get-TextFingerprint([string]$Text) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Text -replace "`r`n", "`n"))
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+# L'impronta di un giudizio: il testo del file, le regole del suo tipo, il riferimento e il glossario che il
+# modello riceve. Se nessuno dei quattro cambia, il giudizio sarebbe lo stesso.
+function Get-JudgementFingerprint([string]$Path, $Profile, [string]$Glossary) {
+    $content = [IO.File]::ReadAllText($Path)
+    return Get-TextFingerprint ((@($content, $Profile.RulesKey, $Profile.Reference, $Glossary) -join "`n`0`n"))
+}
+
+function ConvertFrom-JudgementCache([string]$Text) {
+    if (-not $Text.Trim()) { return @{} }
+    $entries = @{}
+    $parsed = $Text | ConvertFrom-Json -AsHashtable
+    foreach ($path in $parsed.Keys) { $entries[$path] = $parsed[$path] }
+    return $entries
+}
+
+function Read-CheckoutJudgements {
+    if (-not (Test-Path $cacheFile -PathType Leaf)) { return @{} }
+    return ConvertFrom-JudgementCache ([IO.File]::ReadAllText($cacheFile))
+}
+
+function Read-BranchJudgements([string]$Reference) {
+    if (-not $Reference) { return @{} }
+    git cat-file -e "${Reference}:$cacheFile" 2>$null
+    $found = $LASTEXITCODE -eq 0
+    $global:LASTEXITCODE = 0
+    if (-not $found) { return @{} }
+    return ConvertFrom-JudgementCache ((Invoke-RunGit show "${Reference}:$cacheFile") -join "`n")
+}
+
+# I giudizi gia' pagati stanno nel checkout e nel ramo di destinazione (una run gia' integrata), per file con
+# l'impronta prima e dopo le correzioni e i rilievi residui, e nel ramo dei giudizi di tutte le run.
+function Read-JudgementStores {
+    $targetReference = Get-RunBranchReference $runTargetBranch
+    return @(
+        @{ Reference = $null; Entries = Read-CheckoutJudgements }
+        @{ Reference = $targetReference; Entries = Read-BranchJudgements $targetReference }
+    )
+}
+
+# Il ramo dei giudizi li indicizza per impronta, non per ramo: la run di main ritrova quelli pagati dalla run di
+# staging sullo stesso testo, con le stesse regole e lo stesso contesto.
+function Find-SharedJudgement([string]$Reference, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$Glossary) {
+    $entry = Read-SideStoreJson $Reference "$Fingerprint.json"
+    if (-not $entry) { return $null }
+    if ($entry.output -eq $Fingerprint) { return $entry }
+    if ($entry.input -ne $Fingerprint -or -not (Test-SideStoreFile $Reference "$Fingerprint/$RelativePath")) { return $null }
+    $original = [IO.File]::ReadAllText($RelativePath)
+    Restore-SideStoreFile $Reference $Fingerprint $RelativePath
+    if ((Get-JudgementFingerprint $RelativePath $Profile $Glossary) -eq $entry.output) { return $entry }
+    [IO.File]::WriteAllText($RelativePath, $original)
+    return $null
+}
+
+# Un file uguale al testo che un giudizio ha lasciato riprende i rilievi di quel giudizio; un file uguale al testo
+# che un giudizio ha ricevuto riprende anche le sue correzioni, dal ramo che le porta.
+function Find-CachedJudgement($Stores, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$Glossary) {
+    foreach ($store in $Stores) {
+        $entry = $store.Entries[$RelativePath]
+        if (-not $entry) { continue }
+        if ($entry.output -eq $Fingerprint) { return $entry }
+        if ($entry.input -ne $Fingerprint -or -not $store.Reference) { continue }
+        $original = [IO.File]::ReadAllText($RelativePath)
+        git restore "--source=$($store.Reference)" --worktree -- $RelativePath 2>&1 | Out-Null
+        $global:LASTEXITCODE = 0
+        if ((Get-JudgementFingerprint $RelativePath $Profile $Glossary) -eq $entry.output) { return $entry }
+        [IO.File]::WriteAllText($RelativePath, $original)
+    }
+    return $null
+}
+
+# Le correzioni si confrontano con l'indice: i file che i passi precedenti hanno scritto ci entrano prima del
+# giudizio, cosi' annullare una correzione non annulla il loro lavoro.
+function Save-RunCheckout {
+    $paths = @($docsDirectory, $decisionsDirectory | Where-Object { Test-Path $_ })
+    Invoke-RunGit add -A -- @paths | Out-Null
+}
+
+function Write-JudgementCache([string]$Path, [hashtable]$Entries) {
+    $ordered = [ordered]@{}
+    foreach ($key in @($Entries.Keys | Sort-Object)) { $ordered[$key] = $Entries[$key] }
+    New-Item -ItemType Directory -Force -Path (Split-Path ([IO.Path]::GetFullPath($Path, (Get-Location).Path))) | Out-Null
+    [IO.File]::WriteAllText([IO.Path]::GetFullPath($Path, (Get-Location).Path), (ConvertTo-Json -InputObject $ordered -Depth 5) + "`n")
+}
+
+# Ogni file giudicato va subito nel ramo dei giudizi, sotto l'impronta del testo prima e dopo le correzioni: una run
+# fallita dopo, o la run di un altro ramo con lo stesso testo, riprende correzioni e rilievi senza pagarli di nuovo.
+function Save-RunProgress($Entry, [string]$RelativePath) {
+    $record = ConvertTo-Json -InputObject $Entry -Depth 5
+    # Un giudizio senza correzioni ha la stessa impronta prima e dopo: un solo file.
+    $files = [ordered]@{}
+    $files["$($Entry.input).json"] = $record
+    $files["$($Entry.output).json"] = $record
+    if ($Entry.input -ne $Entry.output) { $files["$($Entry.input)/$RelativePath"] = Get-Item -LiteralPath $RelativePath }
+    try { Save-SideStoreFiles $judgementsBranch $files @("docs: record the style judgement of $RelativePath", $SkipCi) }
+    catch {
+        $script:UnsavedJudgements++
+        Write-Host "##vso[task.logissue type=warning]giudizio di $RelativePath non salvato sul ramo ${judgementsBranch}: $($_.Exception.Message)"
+    }
+}
+
+# Il registro del checkout tiene i giudizi di questa run e quelli di prima ancora validi: un file che non e' piu'
+# il testo lasciato dal suo giudizio non porta un giudizio vecchio nella PR.
+function Get-CheckoutJudgements([hashtable]$Previous, [hashtable]$Current, $Reviews, [string]$Glossary) {
+    $entries = @{}
+    foreach ($review in $Reviews) {
+        $path = ConvertTo-RepositoryPath $review.File.FullName
+        $entry = if ($Current.ContainsKey($path)) { $Current[$path] } else { $Previous[$path] }
+        if ($entry -and (Test-Path $path -PathType Leaf) -and (Get-JudgementFingerprint $path $review.Profile $Glossary) -eq $entry.output) { $entries[$path] = $entry }
+    }
+    return $entries
+}
+
+function Write-RunFindings([string[]]$Lines) {
+    if (-not $findingsFile) { return }
+    $path = [IO.Path]::GetFullPath($findingsFile, (Get-Location).Path)
+    if (-not $Lines) { Remove-Item -Force $path -ErrorAction SilentlyContinue; return }
+    New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
+    [IO.File]::WriteAllText($path, "Rilievi di stile che restano nel documento:`n`n$(($Lines | ForEach-Object { "- $_" }) -join "`n")`n")
+}
+
+function Get-RunFindingLines([string]$RelativePath, [string[]]$Findings) {
+    return @($Findings | Where-Object { $_ } | ForEach-Object { "``$RelativePath``: $_" })
+}
+
+# Un file in sospeso nella run: giudicato con le correzioni, riportato al testo precedente se le correzioni rompono
+# i controlli oggettivi; i rilievi che restano e il registro del giudizio.
+function Invoke-RunFileReview($Review, $FileScope, $FileContext, [string]$RelativePath, [string]$Glossary) {
+    $before = Get-JudgementFingerprint $RelativePath $Review.Profile $Glossary
+    $remaining = $FileContext.Remaining.Count
+    Invoke-SectionReview $Review.File $FileScope $FileContext
+    $findings = @($FileContext.Remaining | Select-Object -Skip $remaining | ForEach-Object { $_.Issue })
+    if ((Test-Corrected) -and (Test-ObjectiveChecks $RelativePath)) {
+        Undo-Corrections
+        $findings += "correzioni dello stile scartate: i controlli oggettivi falliscono sul testo corretto"
+    }
+    $script:Propagated.Clear()
+    Save-RunCheckout
+    return @{ input = $before; output = Get-JudgementFingerprint $RelativePath $Review.Profile $Glossary; findings = @($findings) }
+}
+
+function Get-RunStyleIssues {
+    $setup = Read-JudgeSetup
+    if ($setup.Issue) { return $setup.Issue }
+    $sections = Get-SectionFiles $docsDirectory
+    $glossaryFile = $sections | Where-Object { $glossaryFileName -and $_.Name -eq $glossaryFileName } | Select-Object -First 1
+    $glossaryText = if ($glossaryFile) { [IO.File]::ReadAllText($glossaryFile.FullName) } else { '' }
+    try { $scope = Get-RunScope }
+    catch { return New-Issue $JudgeScope 'verifica non eseguita' $_.Exception.Message }
+    $context = @{
+        Fix       = $fixRequested
+        Rounds    = if ($fixRequested) { $maxRounds } else { 1 }
+        Glossary  = if ($glossaryFile) { Read-Document $glossaryFile.FullName } else { $null }
+        Remaining = [Collections.Generic.List[object]]::new()
+    }
+    $sectionProfile = New-DocumentProfile 'section' $setup
+    $decisionProfile = New-DocumentProfile 'decision' $setup
+    $reviews = @($sections | Where-Object { -not $glossaryFile -or $_.FullName -ne $glossaryFile.FullName } | ForEach-Object { @{ File = $_; Profile = $sectionProfile } })
+    $openDecisions = Get-SectionFiles $decisionsDirectory | Where-Object { (Get-DecisionStatus $_.FullName) -notin $ClosedStatuses }
+    $reviews += @($openDecisions | ForEach-Object { @{ File = $_; Profile = $decisionProfile } })
+
+    $shared = Update-SideStore $judgementsBranch
+    $stores = Read-JudgementStores
+    $judged = @{}
+    $findings = [Collections.Generic.List[string]]::new()
+    Save-RunCheckout
+    foreach ($review in $reviews) {
+        $relativePath = ConvertTo-RepositoryPath $review.File.FullName
+        if (-not $review.Profile.Rules) { continue }
+        $fileScope = Get-FileScope $scope $relativePath $review.Profile
+        if (-not $fileScope.All -and -not $fileScope.Lines) { continue }
+        $fingerprint = Get-JudgementFingerprint $relativePath $review.Profile $glossaryText
+        $entry = Find-SharedJudgement $shared $relativePath $fingerprint $review.Profile $glossaryText
+        if (-not $entry) { $entry = Find-CachedJudgement $stores $relativePath $fingerprint $review.Profile $glossaryText }
+        if ($entry) {
+            Write-Host "${relativePath}: giudizio ripreso senza modello"
+            Save-RunCheckout
+        }
+        else {
+            $fileContext = $context.Clone()
+            foreach ($name in $review.Profile.Keys) { $fileContext[$name] = $review.Profile[$name] }
+            try { $entry = Invoke-RunFileReview $review $fileScope $fileContext $relativePath $glossaryText }
+            catch {
+                Undo-Corrections
+                return New-Issue $JudgeScope 'verifica non eseguita' "$($review.File.Name): $($_.Exception.Message)"
+            }
+            Save-RunProgress $entry $relativePath
+        }
+        $judged[$relativePath] = $entry
+        Get-RunFindingLines $relativePath @($entry.findings) | ForEach-Object { $findings.Add($_) }
+    }
+    $unsaved = if ($script:UnsavedJudgements) { "; giudizi non salvati sul ramo ${judgementsBranch}: $($script:UnsavedJudgements)" } else { '' }
+    Write-Host "Giudizio dello stile: $($script:Usage.Requests) richieste, $($script:Usage.Input) token in ingresso, $($script:Usage.Output) in uscita$unsaved"
+    Write-JudgementCache $cacheFile (Get-CheckoutJudgements $stores[0].Entries $judged $reviews $glossaryText)
+    Write-RunFindings @($findings)
+    $script:Tolerated = @($findings)
+    return @()
+}
+
+#endregion
+
 function Get-StyleIssues {
     $setup = Read-JudgeSetup
     if ($setup.Issue) { return $setup.Issue }
@@ -1159,7 +1431,7 @@ function Write-ToleratedFindings([string[]]$Findings) {
 $script:Tolerated = @()
 $script:Propagated = [Collections.Generic.HashSet[string]]::new()
 Invoke-Verification {
-    $issues = @(Get-StyleIssues)
+    $issues = if ($runMode) { @(Get-RunStyleIssues) } else { @(Get-StyleIssues) }
     if (-not $issues -and $script:Tolerated) { Write-ToleratedFindings $script:Tolerated }
     $issues
 } "Stile del documento in $docsDirectory conforme alla guida" 'Giudizio dello stile disattivato'

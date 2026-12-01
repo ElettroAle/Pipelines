@@ -2,31 +2,29 @@
 
 # ── CI Step: Registrazione delle decisioni ───────────────────────────────────
 #
-# Dopo l'integrazione nel ramo principale di un repository sorgente, l'ADR di ogni Task arrivato nel ramo
-# principale entra nel corpus delle decisioni, accettato, senza modifiche al testo
-# (V3/CI/Scripts/Adr/Register-Decisions.ps1), e una PR in auto-complete lo porta nel ramo principale del
-# repository delle decisioni. Le integrazioni sono le PR completate nel ramo principale dei repository
-# sorgente dal punto di partenza registrato in baselineFile; per una sorgente "Repo:ramo" sono promozioni,
-# e i Task vengono dalle PR verso quel ramo che la promozione contiene. L'ADR del Task e' la sua
-# descrizione in Markdown; una riga che comincia con l'etichetta della sostituzione nella lingua del
-# documento (es. "Sostituisce") e nomina una decisione la sostituisce. Esiti:
-#   - decisioni registrate: le decisioni e il punto di partenza vanno nella PR dal ramo branch;
-#   - Task senza ADR, ADR non in Markdown o decisione respinta dalla verifica del corpus: il corpus non
-#     cambia, si apre un work item di tipo workItemType che nomina il Task, la PR e il motivo;
-#   - nessun Task: nessuna PR, e il punto di partenza resta;
+# Nella run del documento, l'ADR di ogni Task arrivato nel ramo di integrazione dei repository sorgente entra nel
+# corpus delle decisioni del checkout, accettato, senza modifiche al testo (V3/CI/Scripts/Adr/Register-Decisions.ps1).
+# Il passo non apre PR ne' rami: la PR della run, aperta dal consumer con azureRepos-pull-request.yaml dopo l'ultimo
+# passo, porta il corpus e il punto di partenza. Le integrazioni sono le PR completate nel ramo di integrazione dei
+# repository sorgente dal punto di partenza registrato in baselineFile del ramo baseBranch del documento; per una
+# sorgente "Repo:ramo" sono promozioni, e i Task vengono dalle PR verso quel ramo che la promozione contiene. Con un
+# targetBranch diverso da baseBranch la run e' la bozza: riparte dal ramo di base e registra di nuovo, uguali, le
+# decisioni dei Task arrivati nel suo ramo e non ancora nel ramo di base. L'ADR del Task e' la sua descrizione in
+# Markdown; una riga che comincia con l'etichetta della sostituzione nella lingua del documento (es. "Sostituisce") e
+# nomina una decisione la sostituisce. Esiti:
+#   - decisioni registrate: le decisioni e il punto di partenza nuovo restano nel checkout;
+#   - Task senza ADR, ADR non in Markdown o decisione respinta dalla verifica del corpus: il corpus non cambia e il
+#     Task ha un solo work item di tipo workItemType, con il tag decision-rejected:<Task>, che nomina il Task, la
+#     PR, il ramo e il motivo, aggiornato a ogni run di ogni ramo e chiuso quando la decisione entra; un work item
+#     aperto prima del tag si ritrova dal titolo «Decisione del Task <Task> non registrata»;
+#   - nessun Task: il checkout non cambia;
 #   - passo fallito: nulla cambia, la run successiva riprende dallo stesso punto di partenza.
-# Senza punto di partenza il passo lo registra senza registrare decisioni. Una PR del ramo branch ancora
-# aperta si unisce prima di registrare, cosi' numeri e Task restano unici. Il checkout deve portare tutta
-# la storia (fetchDepth: 0). L'identita' della build deve leggere i repository sorgente e i work item,
-# contribuire al repository, creare rami, contribuire alle PR e creare work item.
-# Con un targetBranch diverso da main il passo registra le decisioni nella bozza su quel ramo: le integrazioni
-# sono quelle nel ramo sourceBranch dei repository sorgente, su main per un repository che non lo ha, il ramo
-# della PR prende il nome del ramo di destinazione come suffisso (es. decisions/register-staging) e il work
-# item di una decisione che non entra lo nomina nel titolo. Dopo la promozione della bozza
-# (documentation-promote.yaml) il passo non gira.
+# Senza punto di partenza il passo lo registra senza registrare decisioni. Il checkout deve partire da baseBranch.
+# L'identita' della build deve leggere il repository del documento, i repository sorgente e i work item, e creare e
+# modificare work item. Dopo la promozione della bozza (documentation-promote.yaml) il passo non gira.
 #
 # Riusato da:
-#   il consumer, nel job che segue l'integrazione nel ramo principale dei repository sorgente
+#   il consumer, nella run del documento che segue l'integrazione nei repository sorgente
 #
 # Parametri
 # ─────────
@@ -36,10 +34,8 @@
 #   baselineFile       → file con l'istante dell'ultima registrazione (default: .decisions-baseline)
 #   language           → lingua del documento, per le sezioni e l'etichetta della sostituzione (default: IT)
 #   workItemType       → tipo del work item di una decisione che non entra (default: Bug)
-#   branch             → ramo della PR, con il suffisso -<targetBranch> se targetBranch non e' main
-#                        (default: decisions/register)
-#   title              → titolo della PR (default: docs(decisions): decisions of the work arrived in <targetBranch>)
-#   targetBranch       → ramo del documento su cui si apre la PR: main o un ramo di bozza (default: main)
+#   baseBranch         → ramo del documento ufficiale, da cui parte il checkout (default: main)
+#   targetBranch       → ramo del documento della PR della run: baseBranch o un ramo di bozza (default: main)
 #   sourceBranch       → ramo di integrazione dei repository sorgente (default: targetBranch)
 #   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
 #
@@ -65,13 +61,9 @@ parameters:
     type: string
     default: 'Bug'
 
-  - name: branch
+  - name: baseBranch
     type: string
-    default: 'decisions/register'
-
-  - name: title
-    type: string
-    default: ''
+    default: 'main'
 
   - name: targetBranch
     type: string
@@ -99,22 +91,10 @@ steps:
       ADR_REGISTER_SOURCES: ${{ join(';', parameters.sources) }}
       DECISIONS_DIRECTORY: ${{ parameters.decisionsDirectory }}
       ADR_REGISTER_BASELINE: ${{ parameters.baselineFile }}
-      ADR_REGISTER_BRANCH: ${{ iif(eq(parameters.targetBranch, 'main'), parameters.branch, format('{0}-{1}', parameters.branch, parameters.targetBranch)) }}
       ADR_REGISTER_WORK_ITEM_TYPE: ${{ parameters.workItemType }}
       ADR_REGISTER_DESCRIPTION_FILE: '$(Agent.TempDirectory)/decision-registration.md'
       DOCUMENT_LANGUAGE: ${{ parameters.language }}
+      BASE_BRANCH: ${{ parameters.baseBranch }}
       TARGET_BRANCH: ${{ parameters.targetBranch }}
       SOURCE_BRANCH: ${{ parameters.sourceBranch }}
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
-
-  - template: azureRepos-pull-request.yaml
-    parameters:
-      paths:
-        - ${{ parameters.decisionsDirectory }}
-        - ${{ parameters.baselineFile }}
-      branch: ${{ iif(eq(parameters.targetBranch, 'main'), parameters.branch, format('{0}-{1}', parameters.branch, parameters.targetBranch)) }}
-      title: "${{ coalesce(parameters.title, format('docs(decisions): decisions of the work arrived in {0}', parameters.targetBranch)) }}"
-      descriptionFile: '$(Agent.TempDirectory)/decision-registration.md'
-      targetBranch: ${{ parameters.targetBranch }}
-      templatesDirectory: ${{ parameters.templatesDirectory }}
-      condition: and(succeeded(), eq(variables['decisionRegistrationChanged'], 'True'))

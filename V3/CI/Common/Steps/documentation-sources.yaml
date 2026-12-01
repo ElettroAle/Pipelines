@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ── CI Step: Sorgenti del documento ──────────────────────────────────────────
+#
+# Su ogni run che scrive il documento registra nel checkout del documento il file sourcesFile, in JSON
+# (V3/CI/Scripts/Documentation/Write-DocumentSources.ps1): per ogni repository sorgente il ramo letto, il commit e
+# l'albero git del commit; per il checkout dei template in templatesDirectory, i passi che scrivono il documento, il
+# nome del repository, il commit e l'albero git; per ogni file in generatedPaths l'impronta SHA-256 del contenuto,
+# senza contare gli a capo. Il ramo letto e' sourceBranch, main per un repository che non lo ha.
+# documentation-promote.yaml confronta gli alberi della bozza con quelli della run del ramo principale;
+# document-sources-verify.yaml, nel controllo di qualita', confronta i file generati con le impronte. Il passo va
+# dopo l'ultimo che scrive file generati e prima della PR della run, che porta il file con i paths del consumer.
+#
+# Riusato da:
+#   il consumer, nella run che scrive il documento, prima del passo che apre la PR
+#
+# Parametri
+# ─────────
+#   sourceRepositories → repository sorgente del documento [REQUIRED]
+#   sourcesDirectory   → cartella con il checkout di ogni repository sorgente in <repository>
+#                        (default: $(Pipeline.Workspace)/sources)
+#   sourceBranch       → ramo dei repository sorgente (default: targetBranch)
+#   targetBranch       → ramo del documento della run (default: main)
+#   generatedPaths     → cartelle o file generati del documento, relativi a workingDirectory
+#                        (default: docs/architecture/c4/generated)
+#   sourcesFile        → file delle sorgenti, relativo a workingDirectory (default: .document-sources)
+#   workingDirectory   → checkout del repository del documento (default: $(Build.SourcesDirectory))
+#   templatesDirectory → checkout del repo dei template, registrato fra le sorgenti del documento
+#                        (default: $(Pipeline.Workspace)/pipeline-templates)
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: sourceRepositories
+    type: object
+
+  - name: sourcesDirectory
+    type: string
+    default: '$(Pipeline.Workspace)/sources'
+
+  - name: sourceBranch
+    type: string
+    default: ''
+
+  - name: targetBranch
+    type: string
+    default: 'main'
+
+  - name: generatedPaths
+    type: object
+    default:
+      - 'docs/architecture/c4/generated'
+
+  - name: sourcesFile
+    type: string
+    default: '.document-sources'
+
+  - name: workingDirectory
+    type: string
+    default: '$(Build.SourcesDirectory)'
+
+  - name: templatesDirectory
+    type: string
+    default: '$(Pipeline.Workspace)/pipeline-templates'
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+steps:
+  - task: PowerShell@2
+    displayName: 'Sources of the ${{ parameters.targetBranch }} documentation'
+    inputs:
+      filePath: '${{ parameters.templatesDirectory }}/V3/CI/Scripts/Documentation/Write-DocumentSources.ps1'
+      workingDirectory: '${{ parameters.workingDirectory }}'
+      pwsh: true
+    env:
+      DOCUMENT_SOURCE_REPOSITORIES: ${{ join(';', parameters.sourceRepositories) }}
+      DOCUMENT_SOURCES_DIRECTORY: ${{ parameters.sourcesDirectory }}
+      DOCUMENT_TEMPLATES_DIRECTORY: ${{ parameters.templatesDirectory }}
+      DOCUMENT_GENERATED_PATHS: ${{ join(';', parameters.generatedPaths) }}
+      DOCUMENT_SOURCES_FILE: ${{ parameters.sourcesFile }}
+      SOURCE_BRANCH: ${{ parameters.sourceBranch }}
+      TARGET_BRANCH: ${{ parameters.targetBranch }}
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)

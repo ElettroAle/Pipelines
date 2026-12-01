@@ -58,6 +58,7 @@ $SummaryTag = $DocumentLanguage.SummaryTag
 $NetworkTag = $DocumentLanguage.NetworkTag
 $NetworkViewSuffix = $DocumentLanguage.NetworkViewSuffix
 $NodeDescriptions = $DocumentLanguage.NodeDescriptions
+$NodeFallbackDescription = $DocumentLanguage.NodeFallbackDescription
 $LevelSummaries = $DocumentLanguage.LevelSummaries
 $ViewNameFormat = $DocumentLanguage.ViewNameFormat
 $LinkedListLimit = 5
@@ -525,6 +526,11 @@ function Get-NodeKindIssues($Environments) {
         ForEach-Object { New-Issue $Repository 'livello di nodo senza frasi nella lingua' $(if ($_) { $_ } else { '(nessuno)' }) }
 }
 
+function Get-NodeFallbackIssues($Environments) {
+    $nodes = @($Environments | ForEach-Object { Get-TreeNodes $_.nodes })
+    if ($nodes.Count -and -not $NodeFallbackDescription) { New-Issue $Repository 'lingua senza frase di ripiego dei nodi' $DocumentLanguage.DocumentLang }
+}
+
 # Una vista include per identificativo le istanze dei container.
 function Get-InstanceId($Node, [string]$Container) {
     return "$($Node.id)__$Container"
@@ -688,9 +694,13 @@ function Get-TreeRoot([string]$Id, [hashtable]$Tree) {
 # Le frasi della lingua per il livello del nodo, ognuna con i nomi di cio' che elenca in ordine di nome:
 # i figli, il nodo che lo contiene, la risorsa che espone, le relazioni di un tipo che dal nodo o dal suo
 # contenuto escono o vi entrano, l'ambiente, i moduli che dichiarano il nodo e il suo contenuto. ChildCounts conta
-# per livello i figli e le istanze, nell'ordine in cui compaiono.
+# per livello i figli e le istanze, nell'ordine in cui compaiono. Un nodo che nessuna frase del suo livello descrive,
+# perche' non ospita nulla del modello e nessuna relazione lo raggiunge, ha la frase di ripiego della lingua.
 function Get-NodeDescription($Node, [hashtable]$Tree, $Relationships, [string]$Environment) {
-    return Format-LanguagePhrases $NodeDescriptions[$Node.kind] { param($Binding) Get-DescribedNames $Node $Binding $Tree $Relationships $Environment }
+    $names = { param($Binding) Get-DescribedNames $Node $Binding $Tree $Relationships $Environment }
+    $description = Format-LanguagePhrases $NodeDescriptions[$Node.kind] $names
+    if ($description) { return $description }
+    return Format-LanguagePhrases $NodeFallbackDescription $names
 }
 
 # Un'istanza ha il livello della risorsa che la ospita, se il lettore lo scrive.
@@ -1044,8 +1054,8 @@ function Get-GenerationIssues {
     $name = $Repository.ToLowerInvariant()
     $outputs = [ordered]@{ "containers/$name.dsl" = Format-Model $fragments; "views/$name.dsl" = Format-Views $fragments $system; 'context.dsl' = Format-Context }
     $environments = Get-DeploymentEnvironments $fragments
-    $kindIssues = @(Get-NodeKindIssues $environments)
-    if ($kindIssues) { return $kindIssues }
+    $languageIssues = @(Get-NodeKindIssues $environments) + @(Get-NodeFallbackIssues $environments)
+    if ($languageIssues) { return $languageIssues }
     if ($environments) {
         $script:NodeTexts = @{}
         $plans = @(Get-DeploymentPlans $environments)

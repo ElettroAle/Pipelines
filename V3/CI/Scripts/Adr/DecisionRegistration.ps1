@@ -2,21 +2,23 @@
 
 # Registrazione delle decisioni dei Task arrivati nel ramo principale dei repository sorgente
 # (Register-Decisions.ps1). Le integrazioni sono le PR completate nel ramo principale fra il punto di
-# partenza registrato nel repository delle decisioni e l'istante del server all'avvio: per un repository
+# partenza registrato nel ramo di base del documento e l'istante del server all'avvio: per un repository
 # con un ramo di sviluppo sono promozioni, e i Task vengono dalle PR di sviluppo che contengono. L'ADR del
-# Task, scritto in Markdown, entra nel corpus senza modifiche, accettato, con data, Task e PR nel
-# frontmatter. Ogni Task da' una sola decisione. Un Task senza ADR, un ADR non in Markdown o una decisione
-# che la verifica del corpus respinge aprono un work item e lasciano il corpus com'era. Il ramo di integrazione
-# dei repository sorgente e' SOURCE_BRANCH, di default il ramo di destinazione: un repository che non ha quel
-# ramo si legge su main.
+# Task, scritto in Markdown, entra nel corpus del checkout senza modifiche, accettato, con data, Task e PR nel
+# frontmatter: il passo non apre PR, la PR della run porta il corpus. Ogni Task da' una sola decisione. Una
+# bozza riparte dal ramo di base, e registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non
+# ancora nel ramo di base. Un Task senza ADR, un ADR non in Markdown o una decisione che la verifica del corpus
+# respinge lasciano il corpus com'era e hanno un solo work item per Task, aggiornato a ogni run e chiuso quando la
+# decisione entra. Il ramo di integrazione dei repository sorgente e' SOURCE_BRANCH, di default il ramo di
+# destinazione: un repository che non ha quel ramo si legge su main.
 
 . "$PSScriptRoot/../Common/DocumentLanguage.ps1"
+. "$PSScriptRoot/../AzureBoards/FailureWorkItems.ps1"
 
 $DecisionFilePattern = '^\d{4}-[a-z0-9-]+\.md$'
 $DecisionIdPattern = '\d{4}-[a-z0-9-]+'
 $ApiVersion = '7.1'
 $PageSize = 100
-$WorkItemTitleLength = 255
 $SlugLength = 60
 
 function Split-List([string]$Value) {
@@ -44,7 +46,7 @@ function Get-RegistrationSettings {
         Sources            = $sources
         DecisionsDirectory = Get-Setting $env:DECISIONS_DIRECTORY 'docs/decisions'
         BaselineFile       = Get-Setting $env:ADR_REGISTER_BASELINE '.decisions-baseline'
-        Branch             = (Get-Setting $env:ADR_REGISTER_BRANCH 'decisions/register') -replace '^refs/heads/', ''
+        BaseBranch         = (Get-Setting $env:BASE_BRANCH 'main') -replace '^refs/heads/', ''
         TargetBranch       = (Get-Setting $env:TARGET_BRANCH 'main') -replace '^refs/heads/', ''
         SourceBranch       = (Get-Setting $env:SOURCE_BRANCH (Get-Setting $env:TARGET_BRANCH 'main')) -replace '^refs/heads/', ''
         WorkItemType       = Get-Setting $env:ADR_REGISTER_WORK_ITEM_TYPE 'Bug'
@@ -185,25 +187,25 @@ function Get-Task($Settings, [int]$Id) {
     }
 }
 
+# Il punto di partenza e' quello del ramo di base: la bozza non ne ha uno suo, riparte ogni volta dal documento
+# ufficiale.
 function Read-Baseline($Settings) {
-    $path = Get-FullPath $Settings.BaselineFile
-    if (-not (Test-Path $path -PathType Leaf)) { return $null }
-    return [DateTimeOffset]::Parse(([IO.File]::ReadAllText($path)).Trim(), [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
+    $remote = Invoke-RegistrationGit ls-remote origin "refs/heads/$($Settings.BaseBranch)"
+    if (-not "$remote".Trim()) { return $null }
+    Invoke-RegistrationGit fetch -q origin "+refs/heads/$($Settings.BaseBranch):refs/remotes/origin/$($Settings.BaseBranch)" | Out-Null
+    $object = "refs/remotes/origin/$($Settings.BaseBranch):$($Settings.BaselineFile -replace '\\', '/' -replace '^\./', '')"
+    git cat-file -e $object 2>$null
+    $found = $LASTEXITCODE -eq 0
+    $global:LASTEXITCODE = 0
+    if (-not $found) { return $null }
+    $text = (Invoke-RegistrationGit show $object) -join "`n"
+    return [DateTimeOffset]::Parse($text.Trim(), [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
 }
 
 function Save-Baseline($Settings, [DateTimeOffset]$Instant) {
     $path = Get-FullPath $Settings.BaselineFile
     New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
     [IO.File]::WriteAllText($path, "$($Instant.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ'))`n")
-}
-
-# La PR di una registrazione precedente puo' essere ancora aperta: senza le sue decisioni questa run ne
-# riuserebbe i numeri e registrerebbe di nuovo i suoi Task.
-function Merge-PendingRegistration($Settings) {
-    $remote = Invoke-RegistrationGit ls-remote origin "refs/heads/$($Settings.Branch)"
-    if (-not "$remote".Trim()) { return }
-    Invoke-RegistrationGit fetch -q origin "+refs/heads/$($Settings.Branch):refs/remotes/origin/$($Settings.Branch)" | Out-Null
-    Invoke-RegistrationGit -c user.name=Pipeline -c user.email=pipeline@noreply.local merge -q --no-edit "refs/remotes/origin/$($Settings.Branch)" | Out-Null
 }
 
 function Get-Frontmatter([string]$Content) {
@@ -331,18 +333,35 @@ function Get-IntegrationLabel($Integration) {
     return $label
 }
 
+# Un Task rifiutato e' la stessa causa su ogni ramo e in ogni run: una bozza ricostruita da main rilegge le stesse
+# integrazioni. I work item aperti prima del tag hanno solo il titolo, che inizia cosi'.
+function Get-RejectionTag($Task) {
+    return "decision-rejected:$($Task.Id)"
+}
+
+function Get-RejectionLegacyTitle($Task) {
+    return "Decisione del Task $($Task.Id) non registrata"
+}
+
+function New-RegistrationBoard($Settings) {
+    $board = New-FailureBoard $Settings.WorkItemType
+    $board.CollectionUri = $Settings.CollectionUri
+    $board.Project = $Settings.Project
+    $board.AccessToken = $Settings.AccessToken
+    return $board
+}
+
 function New-RejectionWorkItem($Settings, $Task, $Integration, [string[]]$Reasons) {
-    $title = "Decisione del Task $($Task.Id) non registrata in $($Settings.TargetBranch): $($Reasons -join '; ')"
-    if ($title.Length -gt $WorkItemTitleLength) { $title = $title.Substring(0, $WorkItemTitleLength) }
+    $title = "$(Get-RejectionLegacyTitle $Task): $($Reasons -join '; ')"
     $reasons = @($Reasons | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
     $steps = "<p>La decisione del Task $($Task.Id), arrivato nel ramo $(ConvertTo-HtmlText $Integration.Branch) con la $(ConvertTo-HtmlText (Get-IntegrationLabel $Integration)), non entra nel corpus delle decisioni.</p><p>Motivi:</p><ul>$reasons</ul>"
-    $operations = @(
-        @{ op = 'add'; path = '/fields/System.Title'; value = $title }
-        @{ op = 'add'; path = '/fields/Microsoft.VSTS.TCM.ReproSteps'; value = $steps }
-        @{ op = 'add'; path = '/relations/-'; value = @{ rel = 'System.LinkTypes.Related'; url = "$($Settings.CollectionUri)/_apis/wit/workItems/$($Task.Id)" } }
-    )
-    $type = [uri]::EscapeDataString($Settings.WorkItemType)
-    return (Invoke-DevOpsApi $Settings "wit/workitems/`$$type" 'POST' $operations 'application/json-patch+json').Body.id
+    $relation = @{ op = 'add'; path = '/relations/-'; value = @{ rel = 'System.LinkTypes.Related'; url = "$($Settings.CollectionUri)/_apis/wit/workItems/$($Task.Id)" } }
+    return (Publish-FailureWorkItem (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $title $steps @() @($relation) (Get-RejectionLegacyTitle $Task)).Id
+}
+
+function Close-RejectionWorkItems($Settings, $Task, [string]$Decision) {
+    $html = "<p>La decisione del Task $($Task.Id) e' entrata nel corpus come $(ConvertTo-HtmlText $Decision).</p>"
+    Close-FailureWorkItemsQuietly (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $html (Get-RejectionLegacyTitle $Task) | Out-Null
 }
 
 function Save-Description($Settings, [string[]]$Lines) {
@@ -357,7 +376,6 @@ function New-Outcome([string]$Status, [string[]]$Lines, [bool]$Publish, [string[
 }
 
 function Invoke-DecisionRegistration($Settings) {
-    Merge-PendingRegistration $Settings
     $now = Get-ServerNow $Settings
     $baseline = Read-Baseline $Settings
     if (-not $baseline) {
@@ -382,6 +400,7 @@ function Invoke-DecisionRegistration($Settings) {
             $result = Add-Decision $Settings $corpus $task $integration $knownIssues
             if ($result.Registered) {
                 $registered.Add($result.Registered)
+                Close-RejectionWorkItems $Settings $task $result.Registered
                 $lines.Add("- $($result.Registered): Task $($task.Id), $(Get-IntegrationLabel $integration)")
                 continue
             }

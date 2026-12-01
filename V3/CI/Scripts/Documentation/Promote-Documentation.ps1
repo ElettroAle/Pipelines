@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# All'inizio della documentazione del ramo principale, la bozza diventa il documento ufficiale se i repository
-# sorgente vi arrivano con gli alberi che la bozza documenta e i passi sono quelli che l'hanno scritta
-# (DocumentationDraft.ps1): la PR dal ramo di bozza e' in auto-complete e la variabile documentationPromoted ferma
-# la nuova stesura nei passi successivi della run.
+# All'inizio della run del ramo principale, il documento della bozza entra nel checkout se i repository sorgente vi
+# arrivano con gli alberi che la bozza documenta e i passi sono quelli che l'hanno scritta (DocumentSources.ps1): la
+# variabile documentationPromoted ferma la nuova stesura nei passi successivi, e la PR della run porta la bozza.
 
-. "$PSScriptRoot/DocumentationDraft.ps1"
+. "$PSScriptRoot/DocumentSources.ps1"
 
-try { $outcome = Invoke-DocumentationPromotion (Get-DraftSettings) }
+try { $outcome = Invoke-DocumentationPromotion (Get-DocumentSourcesSettings) }
 catch {
     Write-Host "##vso[task.logissue type=error]promozione della bozza: $($_.Exception.Message)"
     exit 1

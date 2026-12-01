@@ -6,17 +6,21 @@
 # che fuori dalle cartelle prevale, cosi' la PR resta integrabile. Se le cartelle sul ramo non differiscono dal
 # ramo di destinazione non si apre nessuna PR, e un ramo rimasto senza PR si cancella. Una PR gia'
 # attiva sullo stesso ramo si aggiorna. Il repository e' quello di origin, nel progetto della pipeline.
-# PULL_REQUEST_DESCRIPTION_FILE aggiunge alla descrizione un file scritto da un passo precedente, se
-# esiste: ad esempio le correzioni che quel passo ha fatto senza fermarsi.
+# Con PULL_REQUEST_BASE_BRANCH diverso dalla destinazione, come la bozza che riparte ogni volta dal documento
+# ufficiale, fuori dalle cartelle prevale invece il ramo di base: la destinazione non riceve altrimenti le sue
+# pipeline, prove e guide, e il controllo di qualita' delle sue PR girerebbe su file vecchi.
+# PULL_REQUEST_DESCRIPTION_FILE aggiunge alla descrizione i file scritti dai passi precedenti, separati da punto e
+# virgola, che esistono: ad esempio le correzioni che quei passi hanno fatto senza fermarsi.
 
 $ErrorActionPreference = 'Stop'
 
 $Paths = @("$env:PULL_REQUEST_PATHS" -split ';' | ForEach-Object Trim | Where-Object { $_ })
 $Branch = "$env:PULL_REQUEST_BRANCH" -replace '^refs/heads/', ''
 $Target = if ($env:PULL_REQUEST_TARGET) { $env:PULL_REQUEST_TARGET -replace '^refs/heads/', '' } else { 'main' }
+$Base = "$env:PULL_REQUEST_BASE_BRANCH" -replace '^refs/heads/', '' -replace '^\$\(.*\)$', ''
 $Title = "$env:PULL_REQUEST_TITLE"
 $Description = "$env:PULL_REQUEST_DESCRIPTION"
-$DescriptionFile = "$env:PULL_REQUEST_DESCRIPTION_FILE"
+$DescriptionFiles = @("$env:PULL_REQUEST_DESCRIPTION_FILE" -split ';' | ForEach-Object Trim | Where-Object { $_ })
 $OriginDirectory = "$env:PULL_REQUEST_ORIGIN_DIRECTORY"
 $MergeStrategy = if ($env:PULL_REQUEST_MERGE_STRATEGY) { $env:PULL_REQUEST_MERGE_STRATEGY } else { 'noFastForward' }
 $OriginLabel = if ($env:PULL_REQUEST_ORIGIN_LABEL) { $env:PULL_REQUEST_ORIGIN_LABEL } else { 'Origin' }
@@ -74,8 +78,10 @@ function Get-OriginLine {
 }
 
 function Get-DescriptionFileText {
-    if (-not $DescriptionFile -or -not (Test-Path $DescriptionFile -PathType Leaf)) { return }
-    return "$(Get-Content -Raw $DescriptionFile)".Trim()
+    $texts = foreach ($file in $DescriptionFiles) {
+        if (Test-Path $file -PathType Leaf) { "$(Get-Content -Raw $file)".Trim() }
+    }
+    return (@($texts | Where-Object { $_ }) -join "`n`n")
 }
 
 function Get-PullRequestDescription {
@@ -124,6 +130,13 @@ function Resolve-Conflicts([string]$Worktree) {
     }
 }
 
+function Set-BaseContent([string]$Worktree) {
+    if (-not $Base -or $Base -eq $Target) { return }
+    Invoke-Git . fetch -q origin "+refs/heads/${Base}:refs/remotes/origin/$Base" | Out-Null
+    Invoke-Git $Worktree rm -r -q -f -- . | Out-Null
+    Invoke-Git $Worktree checkout "refs/remotes/origin/$Base" -- . | Out-Null
+}
+
 function Test-Merging([string]$Worktree) {
     git -C $Worktree rev-parse -q --verify MERGE_HEAD 2>&1 | Out-Null
     $merging = $LASTEXITCODE -eq 0
@@ -137,10 +150,9 @@ function Copy-Paths([string]$Worktree) {
         Invoke-Git $Worktree rm -r -q -f --ignore-unmatch -- $relative | Out-Null
         $destination = Join-Path $Worktree $relative
         Remove-Item -Recurse -Force $destination -ErrorAction SilentlyContinue
-        if (Test-Path $path) {
-            New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
-            Copy-Item -Recurse -Force $path $destination
-        }
+        if (-not (Test-Path $path)) { continue }
+        New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
+        Copy-Item -Recurse -Force $path $destination
         Invoke-Git $Worktree add -A -- $relative | Out-Null
     }
 }
@@ -194,6 +206,7 @@ function Publish-PullRequest {
     $worktree = New-BranchWorktree $branchExists
     try {
         if ($branchExists) { Merge-Target $worktree }
+        Set-BaseContent $worktree
         Copy-Paths $worktree
         Resolve-Conflicts $worktree
         $pushed = Save-Branch $worktree

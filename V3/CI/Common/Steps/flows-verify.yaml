@@ -22,6 +22,8 @@
 # Entra ID (AzureCLI@2); con provider anthropic il modello e' Claude a consumo sull'API Anthropic, la
 # riparazione e' un PowerShell@2 senza service connection e la chiave e' una variabile segreta del
 # consumer, mappata in ANTHROPIC_API_KEY: senza, il passo fallisce nominandola.
+# Con la variabile documentationPromoted a True (documentation-promote.yaml) l'allineamento e la riparazione non
+# girano: il documento della bozza e' gia' stato verificato; la verifica dei flussi resta.
 # Richiede Java 17 per la Structurizr CLI e Node.js per il parser Mermaid.
 #
 # Riusato da:
@@ -123,6 +125,7 @@ steps:
   - ${{ if eq(parameters.mode, 'fix') }}:
     - task: PowerShell@2
       displayName: 'Diagram participants aligned with the C4 model'
+      condition: and(succeeded(), ne(variables['documentationPromoted'], 'True'))
       inputs:
         filePath: '${{ parameters.templatesDirectory }}/V3/CI/Scripts/Mermaid/Sync-DiagramLabels.ps1'
         workingDirectory: '$(Build.SourcesDirectory)'
@@ -139,6 +142,7 @@ steps:
 
     - task: AzureCLI@2
       displayName: 'Diagram flows repaired with the C4 model'
+      condition: and(succeeded(), ne(variables['documentationPromoted'], 'True'))
       inputs:
         azureSubscription: ${{ parameters.serviceConnection }}
         scriptType: pscore
@@ -163,6 +167,7 @@ steps:
   - ${{ if and(eq(parameters.mode, 'fix'), eq(parameters.provider, 'anthropic')) }}:
     - task: PowerShell@2
       displayName: 'Diagram flows repaired with the C4 model'
+      condition: and(succeeded(), ne(variables['documentationPromoted'], 'True'))
       inputs:
         filePath: '${{ parameters.templatesDirectory }}/V3/CI/Scripts/Mermaid/Repair-DiagramFlows.ps1'
         workingDirectory: '$(Build.SourcesDirectory)'

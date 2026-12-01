@@ -1206,7 +1206,7 @@ Describe "Funzionalità: Bozza della documentazione per il lavoro arrivato in st
     Context "Scenario: nulla da aggiornare in staging" {
         BeforeAll {
             $unchangedWiki = New-Wiki
-            $unchangedDocs = Add-DraftDocs (New-ValidDocs) { param($Draft) $Draft['.draft-sources'] = '{"sources":[]}' }
+            $unchangedDocs = Add-DraftDocs (New-ValidDocs) { param($Draft) $Draft['.document-sources'] = '{"sources":[]}' }
             $unchanged = Invoke-DraftPublish $unchangedDocs $unchangedWiki
         }
         AfterAll { Remove-Item -Recurse -Force $unchangedWiki.Root -ErrorAction SilentlyContinue }
