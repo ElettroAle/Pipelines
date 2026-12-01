@@ -1254,7 +1254,7 @@ function Get-CheckoutJudgements([hashtable]$Previous, [hashtable]$Current, $Revi
 function Write-RunFindings([string[]]$Lines) {
     if (-not $findingsFile) { return }
     $path = [IO.Path]::GetFullPath($findingsFile, (Get-Location).Path)
-    if (-not $Lines) { Remove-Item $path -ErrorAction SilentlyContinue; return }
+    if (-not $Lines) { Remove-Item -Force $path -ErrorAction SilentlyContinue; return }
     New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
     [IO.File]::WriteAllText($path, "Rilievi di stile che restano nel documento:`n`n$(($Lines | ForEach-Object { "- $_" }) -join "`n")`n")
 }

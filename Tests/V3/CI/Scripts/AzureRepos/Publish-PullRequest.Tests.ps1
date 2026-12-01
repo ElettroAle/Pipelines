@@ -374,7 +374,7 @@ Describe 'Publish-PullRequest' {
         BeforeAll {
             Reset-Stub
             $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'parte'; '.documentation-change' = 'impronta' }
-            Remove-Item (Join-Path $checkout.Clone '.documentation-change')
+            Remove-Item -Force (Join-Path $checkout.Clone '.documentation-change')
             $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_PATHS = "$Generated;.documentation-change" }
         }
 

@@ -1941,7 +1941,9 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
         }
         finally { Remove-RunRepository $repository }
         $repository = New-RunRepository $Filled
-        [IO.File]::WriteAllText((Join-Path $repository.Bare 'hooks/pre-receive'), "#!/bin/sh`nexit 1`n")
+        # Un origin che respinge il push, come Azure Repos senza il permesso di creare il ramo: un hook non basta,
+        # perche' git lo esegue solo se il file e' eseguibile e i permessi non si portano fra sistemi.
+        Invoke-Git -C $repository.Root config remote.origin.pushurl "$($repository.Bare)-senza-permesso" | Out-Null
         try {
             $refused = Invoke-RunStyleCheck $repository
             $refused.ExitCode | Should -Be 0 -Because $refused.Output

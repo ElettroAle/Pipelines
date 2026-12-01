@@ -636,8 +636,9 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
     It 'Un ramo delle stesure che non accetta il push non ferma un aggiornamento riuscito, e l esito lo dice' {
         $repository = New-UpdateRepository -Change $QueueChange
         Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
-        $hook = Join-Path $repository.Bare 'hooks/pre-receive'
-        [IO.File]::WriteAllText($hook, "#!/bin/sh`nwhile read old new ref; do [ `"`$ref`" = refs/heads/documentation-changes ] && exit 1; done`nexit 0`n")
+        # Un origin che respinge il push, come Azure Repos senza il permesso di creare il ramo: un hook non basta,
+        # perche' git lo esegue solo se il file e' eseguibile e i permessi non si portano fra sistemi.
+        Invoke-Git -C $repository.Root config remote.origin.pushurl "$($repository.Bare)-senza-permesso" | Out-Null
         try {
             $result = Invoke-Update $repository
             $result.Outcome.Status | Should -Be 'updated'
