@@ -7,7 +7,9 @@
 # indicate si sostituiscono per intero con quelle scritte dalla pipeline. Il ramo puo' gia' portare i
 # commit di un passo precedente: si riparte da li' e si integra l'ultimo commit di targetBranch, che fuori
 # dalle cartelle prevale, cosi' la PR non resta in conflitto. Se il contenuto non differisce da targetBranch
-# non si apre nessuna PR; una PR attiva sullo stesso ramo si aggiorna. L'identita' della build deve poter
+# non si apre nessuna PR; una PR attiva sullo stesso ramo si aggiorna. Con baseBranch diverso da targetBranch, come
+# la bozza che riparte ogni volta dal documento ufficiale, fuori dalle cartelle prevale baseBranch: la destinazione
+# riceve cosi' anche pipeline, prove e guide del documento ufficiale. L'identita' della build deve poter
 # contribuire al repository, creare rami e contribuire alle PR; il repository e' quello di origin del
 # checkout, nel progetto della pipeline.
 #
@@ -26,6 +28,8 @@
 #                        l'ultimo commit, es. "Merged PR 12: ..." (default: nessuno)
 #   originLabel        → etichetta della riga che cita quel commit (default: Origin)
 #   targetBranch       → ramo di destinazione (default: main)
+#   baseBranch         → ramo da cui parte il checkout: se diverso da targetBranch, fuori dalle cartelle prevale
+#                        lui (default: nessuno, prevale targetBranch)
 #   mergeStrategy      → noFastForward (default) | squash | rebase | rebaseMerge
 #   autoComplete       → completamento automatico a nome dell'identita' della build (default: true)
 #   deleteSourceBranch → cancella il ramo al completamento (default: true)
@@ -66,6 +70,10 @@ parameters:
   - name: targetBranch
     type: string
     default: 'main'
+
+  - name: baseBranch
+    type: string
+    default: ''
 
   - name: mergeStrategy
     type: string
@@ -115,6 +123,7 @@ steps:
       PULL_REQUEST_ORIGIN_DIRECTORY: ${{ parameters.originDirectory }}
       PULL_REQUEST_ORIGIN_LABEL: ${{ parameters.originLabel }}
       PULL_REQUEST_TARGET: ${{ parameters.targetBranch }}
+      PULL_REQUEST_BASE_BRANCH: ${{ parameters.baseBranch }}
       PULL_REQUEST_MERGE_STRATEGY: ${{ parameters.mergeStrategy }}
       PULL_REQUEST_AUTO_COMPLETE: ${{ parameters.autoComplete }}
       PULL_REQUEST_DELETE_SOURCE_BRANCH: ${{ parameters.deleteSourceBranch }}

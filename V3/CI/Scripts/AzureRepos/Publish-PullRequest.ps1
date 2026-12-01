@@ -6,6 +6,9 @@
 # che fuori dalle cartelle prevale, cosi' la PR resta integrabile. Se le cartelle sul ramo non differiscono dal
 # ramo di destinazione non si apre nessuna PR, e un ramo rimasto senza PR si cancella. Una PR gia'
 # attiva sullo stesso ramo si aggiorna. Il repository e' quello di origin, nel progetto della pipeline.
+# Con PULL_REQUEST_BASE_BRANCH diverso dalla destinazione, come la bozza che riparte ogni volta dal documento
+# ufficiale, fuori dalle cartelle prevale invece il ramo di base: la destinazione non riceve altrimenti le sue
+# pipeline, prove e guide, e il controllo di qualita' delle sue PR girerebbe su file vecchi.
 # PULL_REQUEST_DESCRIPTION_FILE aggiunge alla descrizione i file scritti dai passi precedenti, separati da punto e
 # virgola, che esistono: ad esempio le correzioni che quei passi hanno fatto senza fermarsi.
 
@@ -14,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $Paths = @("$env:PULL_REQUEST_PATHS" -split ';' | ForEach-Object Trim | Where-Object { $_ })
 $Branch = "$env:PULL_REQUEST_BRANCH" -replace '^refs/heads/', ''
 $Target = if ($env:PULL_REQUEST_TARGET) { $env:PULL_REQUEST_TARGET -replace '^refs/heads/', '' } else { 'main' }
+$Base = "$env:PULL_REQUEST_BASE_BRANCH" -replace '^refs/heads/', '' -replace '^\$\(.*\)$', ''
 $Title = "$env:PULL_REQUEST_TITLE"
 $Description = "$env:PULL_REQUEST_DESCRIPTION"
 $DescriptionFiles = @("$env:PULL_REQUEST_DESCRIPTION_FILE" -split ';' | ForEach-Object Trim | Where-Object { $_ })
@@ -126,6 +130,13 @@ function Resolve-Conflicts([string]$Worktree) {
     }
 }
 
+function Set-BaseContent([string]$Worktree) {
+    if (-not $Base -or $Base -eq $Target) { return }
+    Invoke-Git . fetch -q origin "+refs/heads/${Base}:refs/remotes/origin/$Base" | Out-Null
+    Invoke-Git $Worktree rm -r -q -f -- . | Out-Null
+    Invoke-Git $Worktree checkout "refs/remotes/origin/$Base" -- . | Out-Null
+}
+
 function Test-Merging([string]$Worktree) {
     git -C $Worktree rev-parse -q --verify MERGE_HEAD 2>&1 | Out-Null
     $merging = $LASTEXITCODE -eq 0
@@ -195,6 +206,7 @@ function Publish-PullRequest {
     $worktree = New-BranchWorktree $branchExists
     try {
         if ($branchExists) { Merge-Target $worktree }
+        Set-BaseContent $worktree
         Copy-Paths $worktree
         Resolve-Conflicts $worktree
         $pushed = Save-Branch $worktree

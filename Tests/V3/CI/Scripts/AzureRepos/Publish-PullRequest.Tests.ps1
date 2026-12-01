@@ -385,6 +385,61 @@ Describe 'Publish-PullRequest' {
         It 'apre la PR' { @(Get-StubRequests | Where-Object method -EQ 'POST').Count | Should -Be 1 }
     }
 
+    Context 'con il ramo di base diverso dalla destinazione, come la bozza che riparte dal documento ufficiale' {
+        BeforeAll {
+            Reset-Stub
+            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'ufficiale'; 'quality.yml' = 'nuova' }
+            $other = Join-Path (New-Directory 'staging') 'docs'
+            Invoke-Git ([IO.Path]::GetTempPath()) clone -q $checkout.Origin $other 2>$null | Out-Null
+            Write-Files $other @{ 'quality.yml' = 'vecchia'; 'solo-staging.md' = 'avanzo'; "$Generated/contoso.shop.ai.dsl" = 'bozza vecchia' }
+            Save-Commit $other 'staging'
+            Invoke-Git $other push -q origin HEAD:refs/heads/staging | Out-Null
+            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'bozza nuova' }
+            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_TARGET = 'staging'; PULL_REQUEST_BASE_BRANCH = 'main' }
+        }
+
+        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
+
+        It 'porta sul ramo la parte scritta dalla pipeline' {
+            Get-OriginFile $checkout "refs/heads/$Branch" "$Generated/contoso.shop.ai.dsl" | Should -Be 'bozza nuova'
+        }
+
+        It 'porta sul ramo i file fuori dalle cartelle come nel ramo di base, non come nella destinazione' {
+            Get-OriginFile $checkout "refs/heads/$Branch" 'quality.yml' | Should -Be 'nuova'
+            Get-OriginFile $checkout "refs/heads/$Branch" 'solo-staging.md' | Should -BeNullOrEmpty
+        }
+
+        It 'lascia la PR integrabile nella destinazione' {
+            git -C $checkout.Origin merge-base --is-ancestor staging "refs/heads/$Branch"
+            $LASTEXITCODE | Should -Be 0
+        }
+
+        It 'apre la PR verso la destinazione' {
+            (@(Get-StubRequests | Where-Object method -EQ 'POST')[0].body).targetRefName | Should -Be 'refs/heads/staging'
+        }
+    }
+
+    Context 'con il ramo di base uguale alla destinazione' {
+        BeforeAll {
+            Reset-Stub
+            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia'; 'altro.md' = 'di main' }
+            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova'; 'altro.md' = 'del checkout' }
+            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_BASE_BRANCH = 'main' }
+        }
+
+        It 'fuori dalle cartelle prevale la destinazione, come senza ramo di base' {
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            Get-OriginFile $checkout "refs/heads/$Branch" "$Generated/contoso.shop.ai.dsl" | Should -Be 'nuova'
+            Get-OriginFile $checkout "refs/heads/$Branch" 'altro.md' | Should -Be 'di main'
+        }
+    }
+
+    It 'azureRepos-pull-request.yaml riceve baseBranch, vuoto per default' {
+        $template = [IO.File]::ReadAllText((Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Common/Steps/azureRepos-pull-request.yaml")) -replace "`r`n", "`n"
+        $template | Should -Match "(?m)^  - name: baseBranch\n    type: string\n    default: ''$"
+        $template | Should -Match '(?m)^      PULL_REQUEST_BASE_BRANCH: \$\{\{ parameters\.baseBranch \}\}$'
+    }
+
     Context 'con una PR gia'' attiva sul ramo' {
         BeforeAll {
             Reset-Stub -Active @(@{ pullRequestId = 77; createdBy = @{ id = 'build-identity' } })
