@@ -22,8 +22,9 @@
 # modello: una run fallita, una run che non cambia nulla e la run di un altro ramo con lo stesso testo non pagano di
 # nuovo. I rilievi che restano dopo l'ultimo giro vanno in findingsFile, in Markdown, uno per riga con il
 # file e la regola, per la descrizione della PR (descriptionFile di azureRepos-pull-request.yaml): il passo non
-# fallisce per quelli. Un modello non disponibile resta un errore del passo. L'identita' della build deve poter
-# contribuire al repository e creare rami. Senza baseBranch il passo resta quello del controllo di qualita'.
+# fallisce per quelli, ne' per le regole che il modello, dopo la richiesta esplicita, giudica solo in parte: restano
+# rilievi e il file si rigiudica alla run successiva. Un modello non disponibile resta un errore del passo.
+# L'identita' della build deve poter contribuire al repository e creare rami. Senza baseBranch il passo resta quello del controllo di qualita'.
 # Con la variabile documentationPromoted a True (documentation-promote.yaml) il passo non gira: il documento della
 # bozza e' gia' stato giudicato.
 #

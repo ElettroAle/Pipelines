@@ -59,6 +59,7 @@ function Read-AnthropicResponse($Client, $Response) {
     return @{
         Response = $text.text | ConvertFrom-Json
         Usage    = @{ Input = [int]$Response.usage.input_tokens; Output = [int]$Response.usage.output_tokens }
+        StopReason = "$($Response.stop_reason)"
     }
 }
 
