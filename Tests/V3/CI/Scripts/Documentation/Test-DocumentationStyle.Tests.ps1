@@ -45,9 +45,11 @@ BeforeAll {
             $verdict = [ordered]@{}
             $schema = if ($Request.output_config) { $Request.output_config.format.schema } else { $Request.response_format.json_schema.schema }
             $omitted = Join-Path $State 'omit-rule'
-            $omit = if ((Test-Path $omitted) -and -not $user.Contains('REGOLE CHE LA RISPOSTA PRECEDENTE NON HA GIUDICATO')) { (Get-Content -Raw $omitted).Trim() }
-            elseif (Test-Path (Join-Path $State 'omit-always')) { (Get-Content -Raw (Join-Path $State 'omit-always')).Trim() }
-            $schema.properties.rules.items.properties.rule.enum | Where-Object { $_ -ne $omit } | ForEach-Object { $verdict[$_] = [Collections.Generic.List[object]]::new() }
+            $omit = @()
+            if ((Test-Path $omitted) -and -not $user.Contains('REGOLE CHE LA RISPOSTA PRECEDENTE NON HA GIUDICATO')) { $omit += (Get-Content -Raw $omitted).Trim() }
+            if (Test-Path (Join-Path $State 'omit-always')) { $omit += (Get-Content -Raw (Join-Path $State 'omit-always')).Trim() }
+            if (Test-Path (Join-Path $State 'omit-all')) { $omit += @($schema.properties.rules.items.properties.rule.enum) }
+            $schema.properties.rules.items.properties.rule.enum | Where-Object { $omit -notcontains $_ } | ForEach-Object { $verdict[$_] = [Collections.Generic.List[object]]::new() }
             foreach ($rule in $Rules) {
                 if (-not $verdict.Contains($rule.rule)) { continue }
                 if ($rule.until -and $user.Contains($rule.until)) { continue }
@@ -1665,17 +1667,32 @@ Describe "Funzionalità: Modello linguistico delle pipeline di documentazione" {
         }
     }
 
-    Context "Scenario: una regola che il modello non giudica mai" {
+    Context "Scenario: una seconda risposta che giudica solo alcune delle regole chieste" {
         BeforeAll {
             Reset-Stub
+            [IO.File]::WriteAllText((Join-Path $StubState 'omit-rule'), $Filler)
             [IO.File]::WriteAllText((Join-Path $StubState 'omit-always'), $SelfReference)
             $res = Invoke-StyleCheck (New-Docs) 'enforce'
         }
 
-        It "Allora la verifica non passa e nomina la regola" {
+        It "Allora la verifica non passa e nomina la regola che resta senza voce" {
             $res.ExitCode | Should -Be 1 -Because $res.Output
             @(Get-StubRequests).Count | Should -Be 2
-            Get-Issues $res.Output | Where-Object { $_ -like "*verifica non eseguita*il modello non ha giudicato le regole: $SelfReference*" } | Should -Not -BeNullOrEmpty -Because $res.Output
+            Get-Issues $res.Output | Where-Object { $_ -like "*verifica non eseguita*il modello non ha giudicato le regole: $SelfReference)*" } | Should -Not -BeNullOrEmpty -Because $res.Output
+        }
+    }
+
+    Context "Scenario: nessuna voce neppure dopo la richiesta delle regole mancanti" {
+        BeforeAll {
+            Reset-Stub
+            New-Item -ItemType File -Path (Join-Path $StubState 'omit-all') | Out-Null
+            $res = Invoke-StyleCheck (New-Docs) 'enforce'
+        }
+
+        It "Allora le regole valgono giudicate senza violazioni e il riepilogo conta le voci" {
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            @(Get-StubRequests | Where-Object { (Get-UserMessage $_) -like '*DA GIUDICARE (01-introduzione-e-obiettivi.md)*' }).Count | Should -Be 2
+            $res.Output | Should -Match '\S+\.md, giro 1: regole attese (\d+), restituite 0 al primo tentativo e 0 su \1 al secondo'
         }
     }
 
@@ -1949,6 +1966,42 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
             $refused.ExitCode | Should -Be 0 -Because $refused.Output
             Get-Issues $refused.Output 'warning' | Where-Object { $_ -match 'non salvato sul ramo style-judgements' } | Should -Not -BeNullOrEmpty
             $refused.Output | Should -Match 'Giudizio dello stile: .*giudizi non salvati sul ramo style-judgements: 1'
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
+    It "Una seconda risposta che giudica solo alcune delle regole chieste lascia le altre come rilievo, e il file fuori dalla cache" {
+        Reset-Stub
+        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+        [IO.File]::WriteAllText((Join-Path $StubState 'omit-rule'), $Filler)
+        [IO.File]::WriteAllText((Join-Path $StubState 'omit-always'), $SelfReference)
+        $repository = New-RunRepository $Filled
+        try {
+            $res = Invoke-RunStyleCheck $repository @{ STYLE_MAX_ROUNDS = '2' }
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            $vincoli = [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md'))
+            $vincoli | Should -BeLike '*I dati restano in Italia.*' -Because 'le voci restituite valgono'
+            [IO.File]::ReadAllText($repository.Findings) | Should -Match ("(?m)^- ``docs/architecture/02-vincoli\.md``: regole non giudicate: $([regex]::Escape($SelfReference)) \(unità segnate: \d+(, \d+)*\)$")
+            Get-Issues $res.Output 'warning' | Where-Object { $_ -match "02-vincoli\.md: regole non giudicate dal modello: $([regex]::Escape($SelfReference))" } | Should -Not -BeNullOrEmpty -Because $res.Output
+            $res.Output | Should -Match '02-vincoli\.md, giro 1: regole attese (\d+), restituite \d+ al primo tentativo e 1 su 2 al secondo'
+            $cache = [IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable
+            $cache.Keys | Should -Not -Contain 'docs/architecture/02-vincoli.md'
+            Get-OriginBranches $repository | Should -Be @('refs/heads/main')
+        }
+        finally { Remove-RunRepository $repository }
+    }
+
+    It "Nessuna voce neppure dopo la richiesta delle regole mancanti vale come giudizio senza violazioni, registrato nella cache" {
+        Reset-Stub
+        New-Item -ItemType File -Path (Join-Path $StubState 'omit-all') | Out-Null
+        $repository = New-RunRepository $Filled
+        try {
+            $res = Invoke-RunStyleCheck $repository
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            Test-Path $repository.Findings | Should -BeFalse
+            $res.Output | Should -Match '02-vincoli\.md, giro 1: regole attese (\d+), restituite 0 al primo tentativo e 0 su \1 al secondo'
+            $cache = [IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable
+            $cache.Keys | Should -Contain 'docs/architecture/02-vincoli.md'
         }
         finally { Remove-RunRepository $repository }
     }

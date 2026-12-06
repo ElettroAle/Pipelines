@@ -50,5 +50,6 @@ function Invoke-FoundryLanguageModel($Client, [string]$System, [string]$User, $S
     return @{
         Response = $response.choices[0].message.content | ConvertFrom-Json
         Usage    = @{ Input = [int]$response.usage.prompt_tokens; Output = [int]$response.usage.completion_tokens }
+        StopReason = "$($response.choices[0].finish_reason)"
     }
 }
