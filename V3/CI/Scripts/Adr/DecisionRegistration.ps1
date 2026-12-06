@@ -9,8 +9,10 @@
 # bozza riparte dal ramo di base, e registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non
 # ancora nel ramo di base. Un Task senza ADR, un ADR non in Markdown o una decisione che la verifica del corpus
 # respinge lasciano il corpus com'era e hanno un solo work item per Task, aggiornato a ogni run e chiuso quando la
-# decisione entra. Il ramo di integrazione dei repository sorgente e' SOURCE_BRANCH, di default il ramo di
-# destinazione: un repository che non ha quel ramo si legge su main.
+# decisione entra. I Task con un work item di rifiuto aperto restano in coda: ogni run li riprende, con
+# l'integrazione ricostruita dalle loro PR, finche' la decisione entra o il work item si chiude. Il ramo di
+# integrazione dei repository sorgente e' SOURCE_BRANCH, di default il ramo di destinazione: un repository che
+# non ha quel ramo si legge su main.
 
 . "$PSScriptRoot/../Common/DocumentLanguage.ps1"
 . "$PSScriptRoot/../AzureBoards/FailureWorkItems.ps1"
@@ -20,6 +22,9 @@ $DecisionIdPattern = '\d{4}-[a-z0-9-]+'
 $ApiVersion = '7.1'
 $PageSize = 100
 $SlugLength = 60
+$RejectionTitleStart = 'Decisione del Task'
+$RejectionTitlePattern = "^$RejectionTitleStart (\d+) non registrata\b"
+$PullRequestLinkPattern = '^vstfs:///Git/PullRequestId/'
 
 function Split-List([string]$Value) {
     return @("$Value" -split ';' | ForEach-Object Trim | Where-Object { $_ })
@@ -138,53 +143,103 @@ function Get-PullRequestCommitMessages($Settings, [string]$Repository, [int]$Pul
     return $messages
 }
 
+function Get-PullRequest($Settings, [int]$Id) {
+    return (Invoke-DevOpsApi $Settings "git/pullrequests/$Id").Body
+}
+
+function Test-DevelopmentPullRequest($PullRequest, $Source) {
+    return $PullRequest.status -eq 'completed' -and $PullRequest.repository.name -eq $Source.Name -and
+    $PullRequest.targetRefName -eq "refs/heads/$($Source.DevelopmentBranch)"
+}
+
 # Azure Repos chiude ogni PR con il commit "Merged PR <numero>: <titolo>": i commit di una promozione
 # nominano cosi' le PR che porta nel ramo principale, anche quelle passate da un ramo intermedio.
 function Get-DevelopmentPullRequests($Settings, $Source, $Integration) {
     if (-not $Source.DevelopmentBranch) { return @([int]$Integration.pullRequestId) }
     $ids = @(Get-PullRequestCommitMessages $Settings $Source.Name $Integration.pullRequestId |
         Where-Object { $_ -match '^Merged PR (\d+):' } | ForEach-Object { [int]$Matches[1] } | Sort-Object -Unique)
-    return @($ids | Where-Object {
-            $pullRequest = (Invoke-DevOpsApi $Settings "git/pullrequests/$_").Body
-            $pullRequest.status -eq 'completed' -and $pullRequest.repository.name -eq $Source.Name -and
-            $pullRequest.targetRefName -eq "refs/heads/$($Source.DevelopmentBranch)"
-        })
+    return @($ids | Where-Object { Test-DevelopmentPullRequest (Get-PullRequest $Settings $_) $Source })
 }
 
 function Get-LinkedWorkItems($Settings, [string]$Repository, [int]$PullRequest) {
     return @((Invoke-DevOpsApi $Settings "$(Get-RepositoryPath $Repository)/pullRequests/$PullRequest/workitems").Body.value | ForEach-Object { [int]$_.id } | Sort-Object)
 }
 
-function Get-Integrations($Settings, [DateTimeOffset]$From, [DateTimeOffset]$To) {
+function Get-IntegrationBranches($Settings) {
+    $branches = @{}
+    foreach ($source in $Settings.Sources) { $branches[$source.Name] = Get-IntegrationBranch $Settings $source.Name }
+    return $branches
+}
+
+function New-Integration($Source, [string]$Branch, [int]$PullRequest, $Promotion, $Closed, [int[]]$WorkItems = @()) {
+    return [pscustomobject]@{
+        Repository  = $Source.Name
+        Branch      = $Branch
+        PullRequest = $PullRequest
+        Promotion   = $Promotion
+        Closed      = [DateTimeOffset]$Closed
+        WorkItems   = $WorkItems
+    }
+}
+
+function Get-Integrations($Settings, [hashtable]$Branches, [DateTimeOffset]$From, [DateTimeOffset]$To) {
     $integrations = foreach ($source in $Settings.Sources) {
-        $branch = Get-IntegrationBranch $Settings $source.Name
+        $branch = $Branches[$source.Name]
         foreach ($integration in Get-CompletedPullRequests $Settings $source.Name $branch $From $To) {
             $promotion = if ($source.DevelopmentBranch) { [int]$integration.pullRequestId } else { $null }
             foreach ($pullRequest in Get-DevelopmentPullRequests $Settings $source $integration) {
-                [pscustomobject]@{
-                    Repository  = $source.Name
-                    Branch      = $branch
-                    PullRequest = $pullRequest
-                    Promotion   = $promotion
-                    Closed      = [DateTimeOffset]$integration.closedDate
-                    WorkItems   = Get-LinkedWorkItems $Settings $source.Name $pullRequest
-                }
+                New-Integration $source $branch $pullRequest $promotion $integration.closedDate (Get-LinkedWorkItems $Settings $source.Name $pullRequest)
             }
         }
     }
     return @($integrations | Sort-Object Closed, PullRequest)
 }
 
+function Get-LinkedPullRequests($Item) {
+    return @(@($Item.relations) | Where-Object { $_.rel -eq 'ArtifactLink' -and "$($_.url)" -match $PullRequestLinkPattern } |
+        ForEach-Object { [int](([uri]::UnescapeDataString("$($_.url)") -split '/')[-1]) } | Sort-Object -Unique)
+}
+
 function Get-Task($Settings, [int]$Id) {
-    $item = (Invoke-DevOpsApi $Settings "wit/workitems/$Id").Body
+    $item = (Invoke-DevOpsApi $Settings "wit/workitems/$Id`?`$expand=relations").Body
     if ($item.fields.'System.WorkItemType' -ne 'Task') { return $null }
     $format = if ($item.multilineFieldsFormat) { "$($item.multilineFieldsFormat.'System.Description')" } else { 'html' }
     return [pscustomobject]@{
-        Id          = $Id
-        Title       = "$($item.fields.'System.Title')"
-        Description = "$($item.fields.'System.Description')"
-        IsMarkdown  = $format -eq 'markdown'
+        Id           = $Id
+        Title        = "$($item.fields.'System.Title')"
+        Description  = "$($item.fields.'System.Description')"
+        IsMarkdown   = $format -eq 'markdown'
+        PullRequests = Get-LinkedPullRequests $item
     }
+}
+
+# La prima promozione nel ramo di integrazione dopo la PR di sviluppo, entro l'istante della run, che la nomina.
+function Find-Promotion($Settings, $Source, [string]$Branch, $DevelopmentPullRequest, [DateTimeOffset]$To) {
+    $merged = [DateTimeOffset]$DevelopmentPullRequest.closedDate
+    $promotions = @(Get-CompletedPullRequests $Settings $Source.Name $Branch $merged $To | Sort-Object { [DateTimeOffset]$_.closedDate }, pullRequestId)
+    $name = "^Merged PR $($DevelopmentPullRequest.pullRequestId):"
+    return $promotions | Where-Object { @(Get-PullRequestCommitMessages $Settings $Source.Name $_.pullRequestId) -match $name } | Select-Object -First 1
+}
+
+function Get-PullRequestIntegration($Settings, [hashtable]$Branches, [int]$Id, [DateTimeOffset]$To) {
+    $pullRequest = Get-PullRequest $Settings $Id
+    $source = @($Settings.Sources | Where-Object Name -EQ $pullRequest.repository.name) | Select-Object -First 1
+    if (-not $source -or $pullRequest.status -ne 'completed') { return $null }
+    $branch = $Branches[$source.Name]
+    if (-not $source.DevelopmentBranch) {
+        if ($pullRequest.targetRefName -ne "refs/heads/$branch" -or [DateTimeOffset]$pullRequest.closedDate -gt $To) { return $null }
+        return New-Integration $source $branch $Id $null $pullRequest.closedDate
+    }
+    if (-not (Test-DevelopmentPullRequest $pullRequest $source)) { return $null }
+    $promotion = Find-Promotion $Settings $source $branch $pullRequest $To
+    if (-not $promotion) { return $null }
+    return New-Integration $source $branch $Id ([int]$promotion.pullRequestId) $promotion.closedDate
+}
+
+# L'integrazione di un Task in coda e' la prima arrivata nel ramo di integrazione della run fra quelle delle sue PR.
+function Get-TaskIntegration($Settings, [hashtable]$Branches, $Task, [DateTimeOffset]$To) {
+    $integrations = @($Task.PullRequests | ForEach-Object { Get-PullRequestIntegration $Settings $Branches $_ $To } | Where-Object { $_ })
+    return $integrations | Sort-Object Closed, PullRequest | Select-Object -First 1
 }
 
 # Il punto di partenza e' quello del ramo di base: la bozza non ne ha uno suo, riparte ogni volta dal documento
@@ -340,7 +395,7 @@ function Get-RejectionTag($Task) {
 }
 
 function Get-RejectionLegacyTitle($Task) {
-    return "Decisione del Task $($Task.Id) non registrata"
+    return "$RejectionTitleStart $($Task.Id) non registrata"
 }
 
 function New-RegistrationBoard($Settings) {
@@ -351,17 +406,111 @@ function New-RegistrationBoard($Settings) {
     return $board
 }
 
+function New-RejectionText($Task, $Integration, [string[]]$Reasons) {
+    $list = @($Reasons | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
+    return @{
+        Title = Limit-FailureTitle "$(Get-RejectionLegacyTitle $Task): $($Reasons -join '; ')"
+        Html  = "<p>La decisione del Task $($Task.Id), arrivato nel ramo $(ConvertTo-HtmlText $Integration.Branch) con la $(ConvertTo-HtmlText (Get-IntegrationLabel $Integration)), non entra nel corpus delle decisioni.</p><p>Motivi:</p><ul>$list</ul>"
+    }
+}
+
 function New-RejectionWorkItem($Settings, $Task, $Integration, [string[]]$Reasons) {
-    $title = "$(Get-RejectionLegacyTitle $Task): $($Reasons -join '; ')"
-    $reasons = @($Reasons | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
-    $steps = "<p>La decisione del Task $($Task.Id), arrivato nel ramo $(ConvertTo-HtmlText $Integration.Branch) con la $(ConvertTo-HtmlText (Get-IntegrationLabel $Integration)), non entra nel corpus delle decisioni.</p><p>Motivi:</p><ul>$reasons</ul>"
+    $text = New-RejectionText $Task $Integration $Reasons
     $relation = @{ op = 'add'; path = '/relations/-'; value = @{ rel = 'System.LinkTypes.Related'; url = "$($Settings.CollectionUri)/_apis/wit/workItems/$($Task.Id)" } }
-    return (Publish-FailureWorkItem (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $title $steps @() @($relation) (Get-RejectionLegacyTitle $Task)).Id
+    return (Publish-FailureWorkItem (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $text.Title $text.Html @() @($relation) (Get-RejectionLegacyTitle $Task)).Id
+}
+
+# Lo stesso titolo dice gli stessi motivi: il work item resta com'e'. Restituisce gli id dei work item cambiati.
+function Update-RejectionWorkItems($Settings, $Task, $Integration, [string[]]$Reasons, [object[]]$Open) {
+    $text = New-RejectionText $Task $Integration $Reasons
+    $changed = foreach ($item in @($Open | Where-Object Title -CNE $text.Title)) {
+        Set-FailureWorkItemTitle (New-RegistrationBoard $Settings) $item.Id $text.Title $text.Html
+        $item.Id
+    }
+    return @($changed)
 }
 
 function Close-RejectionWorkItems($Settings, $Task, [string]$Decision) {
     $html = "<p>La decisione del Task $($Task.Id) e' entrata nel corpus come $(ConvertTo-HtmlText $Decision).</p>"
     Close-FailureWorkItemsQuietly (New-RegistrationBoard $Settings) (Get-RejectionTag $Task) $html (Get-RejectionLegacyTitle $Task) | Out-Null
+}
+
+# La coda: i work item di rifiuto aperti, per Task. Una coda che la board non restituisce resta per la run dopo,
+# perche' i suoi work item restano aperti.
+function Get-RejectionQueue($Settings) {
+    try { $open = @(Find-OpenFailureWorkItemsByTitle (New-RegistrationBoard $Settings) $RejectionTitleStart) }
+    catch {
+        Write-Host "##vso[task.logissue type=warning]coda delle decisioni non registrate non letta: $($_.Exception.Message)"
+        return @{}
+    }
+    $queue = @{}
+    foreach ($item in $open) {
+        if ($item.Title -notmatch $RejectionTitlePattern) { continue }
+        $task = [int]$Matches[1]
+        if (-not $queue.ContainsKey($task)) { $queue[$task] = [Collections.Generic.List[object]]::new() }
+        $queue[$task].Add($item)
+    }
+    return $queue
+}
+
+function Test-TaskHandled($Run, [int]$Task) {
+    return $Run.Seen.ContainsKey($Task) -or $Run.Corpus.Tasks.ContainsKey($Task)
+}
+
+# Un Task in coda la cui integrazione non e' ancora nel ramo di integrazione della run resta per la run del suo ramo.
+function Get-QueuedTasks($Settings, $Run, [hashtable]$Branches, [DateTimeOffset]$Now) {
+    $queue = Get-RejectionQueue $Settings
+    $queued = foreach ($id in @($queue.Keys)) {
+        if (Test-TaskHandled $Run $id) { continue }
+        $task = Get-Task $Settings $id
+        if (-not $task) { continue }
+        $integration = Get-TaskIntegration $Settings $Branches $task $Now
+        if ($integration) { [pscustomobject]@{ Task = $task; Integration = $integration; WorkItems = @($queue[$id]) } }
+    }
+    return @($queued | Sort-Object { $_.Integration.Closed }, { $_.Task.Id })
+}
+
+function New-RegistrationRun($Settings) {
+    return @{
+        Corpus      = Get-Corpus $Settings
+        KnownIssues = @(Get-CorpusIssues $Settings)
+        Registered  = [Collections.Generic.List[string]]::new()
+        WorkItems   = [Collections.Generic.List[int]]::new()
+        Lines       = [Collections.Generic.List[string]]::new()
+        Seen        = @{}
+    }
+}
+
+function Add-TaskDecision($Settings, $Run, $Task, $Integration) {
+    $result = Add-Decision $Settings $Run.Corpus $Task $Integration $Run.KnownIssues
+    if ($result.Registered) {
+        $Run.Registered.Add($result.Registered)
+        Close-RejectionWorkItems $Settings $Task $result.Registered
+        $Run.Lines.Add("- $($result.Registered): Task $($Task.Id), $(Get-IntegrationLabel $Integration)")
+    }
+    return $result
+}
+
+function Register-IntegratedTask($Settings, $Run, $Task, $Integration) {
+    $result = Add-TaskDecision $Settings $Run $Task $Integration
+    if ($result.Registered) { return }
+    $bug = New-RejectionWorkItem $Settings $Task $Integration $result.Reasons
+    $Run.WorkItems.Add($bug)
+    $Run.Lines.Add("- Task $($Task.Id) non registrato ($(Get-IntegrationLabel $Integration)): work item $bug, $($result.Reasons -join '; ')")
+}
+
+function Register-QueuedTask($Settings, $Run, $Queued) {
+    $result = Add-TaskDecision $Settings $Run $Queued.Task $Queued.Integration
+    if ($result.Registered) { return }
+    $label = Get-IntegrationLabel $Queued.Integration
+    $reasons = $result.Reasons -join '; '
+    $changed = @(Update-RejectionWorkItems $Settings $Queued.Task $Queued.Integration $result.Reasons $Queued.WorkItems)
+    if (-not $changed) {
+        $Run.Lines.Add("- Task $($Queued.Task.Id) ancora in coda ($label): work item $(@($Queued.WorkItems.Id) -join ', '), $reasons")
+        return
+    }
+    $changed | ForEach-Object { $Run.WorkItems.Add($_) }
+    $Run.Lines.Add("- Task $($Queued.Task.Id) non registrato ($label): work item $($changed -join ', '), $reasons")
 }
 
 function Save-Description($Settings, [string[]]$Lines) {
@@ -385,34 +534,24 @@ function Invoke-DecisionRegistration($Settings) {
         return New-Outcome 'baseline' $lines $true
     }
 
-    $corpus = Get-Corpus $Settings
-    $knownIssues = @(Get-CorpusIssues $Settings)
-    $registered = [Collections.Generic.List[string]]::new()
-    $workItems = [Collections.Generic.List[int]]::new()
-    $lines = [Collections.Generic.List[string]]::new()
-    $seen = @{}
-    foreach ($integration in Get-Integrations $Settings $baseline $now) {
+    $run = New-RegistrationRun $Settings
+    $branches = Get-IntegrationBranches $Settings
+    foreach ($integration in Get-Integrations $Settings $branches $baseline $now) {
         foreach ($workItem in $integration.WorkItems) {
-            if ($seen.ContainsKey($workItem) -or $corpus.Tasks.ContainsKey($workItem)) { continue }
-            $seen[$workItem] = $true
+            if (Test-TaskHandled $run $workItem) { continue }
+            $run.Seen[$workItem] = $true
             $task = Get-Task $Settings $workItem
-            if (-not $task) { continue }
-            $result = Add-Decision $Settings $corpus $task $integration $knownIssues
-            if ($result.Registered) {
-                $registered.Add($result.Registered)
-                Close-RejectionWorkItems $Settings $task $result.Registered
-                $lines.Add("- $($result.Registered): Task $($task.Id), $(Get-IntegrationLabel $integration)")
-                continue
-            }
-            $bug = New-RejectionWorkItem $Settings $task $integration $result.Reasons
-            $workItems.Add($bug)
-            $lines.Add("- Task $($task.Id) non registrato ($(Get-IntegrationLabel $integration)): work item $bug, $($result.Reasons -join '; ')")
+            if ($task) { Register-IntegratedTask $Settings $run $task $integration }
         }
     }
+    foreach ($queued in Get-QueuedTasks $Settings $run $branches $now) {
+        $run.Seen[$queued.Task.Id] = $true
+        Register-QueuedTask $Settings $run $queued
+    }
 
-    if (-not $registered.Count -and -not $workItems.Count) { return New-Outcome 'unchanged' @('Nessuna decisione da registrare') $false }
+    if (-not $run.Registered.Count -and -not $run.WorkItems.Count) { return New-Outcome 'unchanged' (@('Nessuna decisione da registrare') + $run.Lines) $false }
     Save-Baseline $Settings $now
-    Save-Description $Settings (@('Decisioni dei Task arrivati nel ramo principale:') + $lines)
-    $status = if ($workItems.Count) { 'rejected' } else { 'registered' }
-    return New-Outcome $status $lines $true $registered $workItems
+    Save-Description $Settings (@('Decisioni dei Task arrivati nel ramo principale:') + $run.Lines)
+    $status = if ($run.WorkItems.Count) { 'rejected' } else { 'registered' }
+    return New-Outcome $status $run.Lines $true $run.Registered $run.WorkItems
 }

@@ -3,13 +3,16 @@
 # Un work item per causa (Publish-FailureReport.ps1, i rifiuti della registrazione delle decisioni e
 # dell'aggiornamento della documentazione). La causa e' un tag, come failure:<impronta di una chiave>: la run dopo con
 # la stessa causa, su qualunque ramo, ritrova il work item aperto, lo aggiorna con un commento invece di aprirne un
-# altro, e lo chiude quando la causa sparisce. I work item aperti prima del tag si ritrovano dal loro titolo.
+# altro, e lo chiude quando la causa sparisce. I work item aperti prima del tag si ritrovano dal loro titolo. Chi
+# tiene in coda le proprie cause ritrova i loro work item aperti dal testo del titolo, e ne cambia il titolo quando
+# la causa cambia.
 
 $FailureTagPrefix = 'failure:'
 $FailureTagLength = 12
 $FailureTitleLength = 255
 $FailureApiVersion = '7.1'
 $FailureRemovedState = 'Removed'
+$FailureBatchSize = 200
 
 function Get-FailureFingerprint([string]$Text) {
     $bytes = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))
@@ -57,13 +60,11 @@ function ConvertTo-WiqlText([string]$Text) {
     return $Text.Replace("'", "''")
 }
 
-function Find-OpenFailureWorkItems($Board, [string]$Tag, [string]$LegacyTitle = '') {
-    $cause = "[System.Tags] CONTAINS '$(ConvertTo-WiqlText $Tag)'"
-    if ($LegacyTitle) { $cause = "($cause OR [System.Title] CONTAINS '$(ConvertTo-WiqlText $LegacyTitle)')" }
+function Find-OpenFailureWorkItemIds($Board, [string]$Cause) {
     $conditions = @(
         '[System.TeamProject] = @project'
         "[System.WorkItemType] = '$(ConvertTo-WiqlText $Board.WorkItemType)'"
-        $cause
+        $Cause
         "[System.State] <> '$(ConvertTo-WiqlText $Board.ClosedState)'"
         "[System.State] <> '$FailureRemovedState'"
     )
@@ -71,6 +72,23 @@ function Find-OpenFailureWorkItems($Board, [string]$Tag, [string]$LegacyTitle = 
     $query = "SELECT [System.Id] FROM WorkItems WHERE $($conditions -join ' AND ') ORDER BY [System.Id]"
     $result = Invoke-FailureBoardApi $Board 'POST' 'wit/wiql' @{ query = $query }
     return @($result.workItems | Where-Object { $_ } | ForEach-Object { [int]$_.id })
+}
+
+function Find-OpenFailureWorkItems($Board, [string]$Tag, [string]$LegacyTitle = '') {
+    $cause = "[System.Tags] CONTAINS '$(ConvertTo-WiqlText $Tag)'"
+    if ($LegacyTitle) { $cause = "($cause OR [System.Title] CONTAINS '$(ConvertTo-WiqlText $LegacyTitle)')" }
+    return Find-OpenFailureWorkItemIds $Board $cause
+}
+
+# I work item aperti il cui titolo contiene il testo, con id e titolo, in ordine di id.
+function Find-OpenFailureWorkItemsByTitle($Board, [string]$TitleText) {
+    $ids = @(Find-OpenFailureWorkItemIds $Board "[System.Title] CONTAINS '$(ConvertTo-WiqlText $TitleText)'")
+    $found = for ($start = 0; $start -lt $ids.Count; $start += $FailureBatchSize) {
+        $batch = $ids[$start..([math]::Min($start + $FailureBatchSize, $ids.Count) - 1)]
+        $result = Invoke-FailureBoardApi $Board 'GET' "wit/workitems?ids=$($batch -join ',')&fields=System.Title"
+        @($result.value) | ForEach-Object { [pscustomobject]@{ Id = [int]$_.id; Title = "$($_.fields.'System.Title')" } }
+    }
+    return @($found | Sort-Object Id)
 }
 
 function Limit-FailureTitle([string]$Title) {
@@ -100,6 +118,14 @@ function Publish-FailureWorkItem($Board, [string]$Tag, [string]$Title, [string]$
     $type = [uri]::EscapeDataString($Board.WorkItemType)
     $created = Invoke-FailureBoardApi $Board 'POST' "wit/workitems/`$$type" (@($fields) + @($Operations)) 'application/json-patch+json'
     return @{ Id = [int]$created.id; Created = $true }
+}
+
+function Set-FailureWorkItemTitle($Board, [int]$Id, [string]$Title, [string]$Html) {
+    $operations = @(
+        @{ op = 'add'; path = '/fields/System.Title'; value = Limit-FailureTitle $Title }
+        @{ op = 'add'; path = '/fields/System.History'; value = $Html }
+    )
+    Invoke-FailureBoardApi $Board 'PATCH' "wit/workitems/$Id" $operations 'application/json-patch+json' | Out-Null
 }
 
 function Close-FailureWorkItem($Board, [int]$Id, [string]$Html) {

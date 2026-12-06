@@ -58,8 +58,8 @@ BeforeAll {
         return @{ Root = $root; Work = $work; Origin = $origin }
     }
 
-    function Set-Board([object[]]$Integrations = @(), [hashtable]$WorkItems = @{}, [int[]]$OpenWorkItems = @()) {
-        $routes = New-AzureDevOpsRoutes $Project $Integrations $WorkItems @('Negozio.Api', 'Negozio.Infra') -OpenWorkItems $OpenWorkItems
+    function Set-Board([object[]]$Integrations = @(), [hashtable]$WorkItems = @{}, [object[]]$OpenWorkItems = @(), [object[]]$PullRequests = @()) {
+        $routes = New-AzureDevOpsRoutes $Project $Integrations $WorkItems @('Negozio.Api', 'Negozio.Infra') -OpenWorkItems $OpenWorkItems -PullRequests $PullRequests
         Set-AzureDevOpsRoutes $Stub $routes
         return $routes
     }
@@ -349,7 +349,7 @@ Describe 'Register-Decisions' {
     It 'aggiorna con un commento il work item ancora aperto dello stesso Task, anche aperto da un altro ramo o dal flusso precedente, invece di aprirne un altro (ADR-2237)' {
         $script:Repository = New-DecisionsRepository
         Set-RegistrationEnvironment
-        Set-Board @(Direct 1306 @(1606)) @{ 1606 = @{ Description = '' } } -OpenWorkItems @(8123) | Out-Null
+        Set-Board @(Direct 1306 @(1606)) @{ 1606 = @{ Description = '' } } -OpenWorkItems @(@{ Id = 8123; Title = 'Decisione del Task 1606 non registrata in staging: decisione tecnica mancante' }) | Out-Null
 
         $outcome = Invoke-Registration
 
@@ -368,7 +368,7 @@ Describe 'Register-Decisions' {
     It 'chiude il work item del Task quando la sua decisione entra (ADR-2237)' {
         $script:Repository = New-DecisionsRepository
         Set-RegistrationEnvironment
-        Set-Board @(Direct 1300 @(1600)) @{ 1600 = @{ Description = New-TaskAdr 'Ora entra' } } -OpenWorkItems @(8124) | Out-Null
+        Set-Board @(Direct 1300 @(1600)) @{ 1600 = @{ Description = New-TaskAdr 'Ora entra' } } -OpenWorkItems @(@{ Id = 8124; Title = 'Decisione del Task 1600 non registrata: decisione non in Markdown'; Tags = @('decision-rejected:1600') }) | Out-Null
 
         $outcome = Invoke-Registration
 
@@ -433,5 +433,233 @@ Describe 'Register-Decisions' {
 
         $LASTEXITCODE | Should -Be 1
         ($output -join "`n") | Should -Match 'type=error\]registrazione delle decisioni'
+    }
+}
+
+# Gli scenari del Bug 2397 «Registrazione delle decisioni: un Task corretto in Markdown non viene più ripreso», con
+# il testo dei criteri di accettazione: un It per ogni Allora e ogni E. I work item aperti dei rifiuti sono la coda dei
+# Task da riprendere (ADR-2398). Il punto di partenza registrato e' il 2026-01-01: le integrazioni dei Task in coda
+# sono piu' vecchie.
+Describe 'Funzionalità: Ripresa delle decisioni non registrate' {
+    BeforeAll {
+        function Rejection([int]$Id, [int]$Task, [string]$Reason = 'decisione non in Markdown', [string]$State = 'Active', [switch]$Legacy) {
+            $title = if ($Legacy) { "Decisione del Task $Task non registrata in staging: $Reason" } else { "Decisione del Task $Task non registrata: $Reason" }
+            $tags = if ($Legacy) { @() } else { @("decision-rejected:$Task") }
+            return @{ Id = $Id; Title = $title; Tags = $tags; State = $State }
+        }
+
+        function Get-BoardItem([int]$Id) {
+            return Get-AzureDevOpsBoard $Stub | Where-Object id -EQ $Id
+        }
+
+        function Get-DecisionOf([int]$Task) {
+            return @(Get-NewDecisions | Where-Object { [IO.File]::ReadAllText($_.FullName) -match "(?m)^task: $Task$" })
+        }
+
+        $script:QueueRepositories = [Collections.Generic.List[string]]::new()
+
+        function New-QueueRepository {
+            $script:Repository = New-DecisionsRepository
+            $QueueRepositories.Add($script:Repository.Root)
+        }
+
+        function Invoke-QueueRun([object[]]$Integrations, [hashtable]$WorkItems, [object[]]$OpenWorkItems, [object[]]$PullRequests = @(), [string]$Sources = 'Negozio.Api:dev;Negozio.Infra') {
+            New-QueueRepository
+            Set-RegistrationEnvironment $Sources
+            Set-Board $Integrations $WorkItems $OpenWorkItems $PullRequests | Out-Null
+            $script:Outcome = Invoke-Registration
+            $script:Requests = @(Get-AzureDevOpsRequests $Stub)
+        }
+    }
+
+    AfterAll {
+        $QueueRepositories | ForEach-Object { Remove-Item -Recurse -Force $_ -ErrorAction SilentlyContinue }
+    }
+
+    Context 'Scenario: Un Task corretto dopo lo scarto entra alla run successiva' {
+        BeforeAll {
+            Invoke-QueueRun @(Promotion 1420 @(@{ Id = 1320; WorkItems = @(1620); Closed = '2025-12-10T10:00:00Z' }) '2025-12-15T10:00:00Z') @{
+                1620 = @{ Description = New-TaskAdr 'Corretta dopo lo scarto'; PullRequests = @(1320) }
+            } @(Rejection 8200 1620)
+            $script:Decision = @(Get-DecisionOf 1620)
+            $script:Content = if ($Decision) { [IO.File]::ReadAllText($Decision[0].FullName) } else { '' }
+        }
+
+        It 'Allora la decisione del Task entra nel corpus con data, PR e promozione della sua integrazione' {
+            $Decision.Count | Should -Be 1
+            $Content | Should -Match "(?m)^date: 2025-12-15`n^task: 1620`n^pull-request: 1320`n^promotion: 1420$"
+        }
+
+        It 'E il suo work item di rifiuto si chiude' {
+            (Get-BoardItem 8200).state | Should -Be 'Closed'
+            @((Get-BoardItem 8200).comments)[-1] | Should -Match "entrata nel corpus come $($Decision[0].BaseName)"
+        }
+    }
+
+    Context 'Scenario: Un work item aperto prima del tag si riprende dal titolo' {
+        BeforeAll {
+            Invoke-QueueRun @(Direct 1321 @(1621) '2025-12-14T10:00:00Z') @{
+                1621 = @{ Description = New-TaskAdr 'Ripresa dal titolo'; PullRequests = @(1321) }
+            } @(Rejection 8201 1621 -Legacy)
+        }
+
+        It 'Allora la decisione del Task N entra nel corpus e il work item si chiude' {
+            @(Get-DecisionOf 1621).Count | Should -Be 1
+            (Get-BoardItem 8201).state | Should -Be 'Closed'
+        }
+    }
+
+    Context 'Scenario: Più work item aperti per lo stesso Task' {
+        BeforeAll {
+            Invoke-QueueRun @(Direct 1322 @(1622) '2025-12-13T10:00:00Z') @{
+                1622 = @{ Description = New-TaskAdr 'Due work item'; PullRequests = @(1322) }
+            } @((Rejection 8202 1622), (Rejection 8203 1622 'decisione tecnica mancante' -Legacy))
+        }
+
+        It 'Allora la decisione entra una sola volta e tutti e due i work item si chiudono' {
+            @(Get-DecisionOf 1622).Count | Should -Be 1
+            @(Get-NewDecisions).Count | Should -Be 1
+            (Get-BoardItem 8202).state | Should -Be 'Closed'
+            (Get-BoardItem 8203).state | Should -Be 'Closed'
+        }
+    }
+
+    Context 'Scenario: Un Task in coda di una sorgente con ramo di sviluppo' {
+        BeforeAll {
+            $merged = @{ Id = 1323; WorkItems = @(1623); Closed = '2025-12-01T10:00:00Z' }
+            Invoke-QueueRun @(
+                (Promotion 1421 @($merged) '2025-11-20T10:00:00Z')
+                (Promotion 1422 @(@{ Id = 1399; WorkItems = @(); Closed = '2025-12-04T10:00:00Z' }) '2025-12-05T10:00:00Z')
+                (Promotion 1423 @($merged) '2025-12-08T10:00:00Z')
+            ) @{
+                1623 = @{ Description = New-TaskAdr 'Promossa dopo lo sviluppo'; PullRequests = @(1323) }
+            } @(Rejection 8204 1623)
+        }
+
+        It 'Allora il frontmatter della decisione porta la PR di sviluppo e la promozione' {
+            $decision = @(Get-DecisionOf 1623)
+            $decision.Count | Should -Be 1
+            [IO.File]::ReadAllText($decision[0].FullName) | Should -Match "(?m)^date: 2025-12-08`n^task: 1623`n^pull-request: 1323`n^promotion: 1423$"
+        }
+    }
+
+    Context 'Scenario: Un Task in coda non ancora arrivato nel ramo di integrazione' {
+        BeforeAll {
+            Invoke-QueueRun @(Promotion 1425 @(@{ Id = 1325; WorkItems = @(1625); Closed = '2025-12-01T10:00:00Z' }) '2099-01-01T10:00:00Z') @{
+                1625 = @{ Description = New-TaskAdr 'Non ancora promossa'; PullRequests = @(1324, 1325, 1326, 1327) }
+            } @(Rejection 8205 1625) @(
+                @{ Id = 1324; Repository = 'Negozio.Api'; Target = 'feature'; Closed = '2025-12-01T09:00:00Z' }
+                @{ Id = 1326; Repository = 'Negozio.Infra'; Target = 'main'; Status = 'active' }
+                @{ Id = 1327; Repository = 'Negozio.Infra'; Target = 'staging'; Closed = '2025-12-02T10:00:00Z' }
+            )
+        }
+
+        It 'Allora il Task non entra, il suo work item non cambia e resta in coda' {
+            Get-DecisionOf 1625 | Should -BeNullOrEmpty
+            @($Requests | Where-Object { $_.Method -eq 'PATCH' }) | Should -BeNullOrEmpty
+            (Get-BoardItem 8205).state | Should -Be 'Active'
+            (Get-BoardItem 8205).title | Should -Be 'Decisione del Task 1625 non registrata: decisione non in Markdown'
+            $Outcome.Status | Should -Be 'unchanged'
+        }
+    }
+
+    Context 'Scenario: Un Task in coda ancora rifiutato per gli stessi motivi' {
+        BeforeAll {
+            Invoke-QueueRun @(Direct 1328 @(1626) '2025-12-12T10:00:00Z') @{
+                1626 = @{ Description = '<h2>Contesto e problema</h2>'; Format = 'html'; PullRequests = @(1328) }
+            } @(Rejection 8206 1626)
+        }
+
+        It 'Allora il work item non riceve né commento né modifica' {
+            @($Requests | Where-Object { $_.Method -eq 'PATCH' }) | Should -BeNullOrEmpty
+            @($Requests | Where-Object { $_.Method -eq 'POST' -and $_.Path -match '/wit/workitems/' }) | Should -BeNullOrEmpty
+            @((Get-BoardItem 8206).comments) | Should -BeNullOrEmpty
+        }
+
+        It 'E l''esito è unchanged, senza pubblicazione, e il punto di partenza non si sposta' {
+            $Outcome.Status | Should -Be 'unchanged'
+            $Outcome.Publish | Should -BeFalse
+            $Outcome.Lines | Should -Contain '- Task 1626 ancora in coda (PR 1328 di Negozio.Infra): work item 8206, decisione non in Markdown'
+            (Get-Text '.decisions-baseline').Trim() | Should -Be $Baseline
+        }
+    }
+
+    Context 'Scenario: Un Task in coda rifiutato per un motivo diverso' {
+        BeforeAll {
+            Invoke-QueueRun @(Direct 1329 @(1627) '2025-12-11T10:00:00Z') @{
+                1627 = @{ Description = "# Senza esito`n`n## Contesto e problema`n`nTesto.`n`n## Opzioni considerate`n`n- Una"; PullRequests = @(1329) }
+            } @(Rejection 8207 1627)
+        }
+
+        It 'Allora il suo work item riceve il titolo con il nuovo motivo e un commento con i nuovi motivi' {
+            $item = Get-BoardItem 8207
+            $item.title | Should -BeLike "Decisione del Task 1627 non registrata: *sezione mancante 'Esito della decisione'*"
+            $item.title | Should -Not -Match 'decisione non in Markdown'
+            @($item.comments).Count | Should -Be 1
+            [Net.WebUtility]::HtmlDecode(@($item.comments)[0]) | Should -Match "Motivi:.*sezione mancante 'Esito della decisione'"
+            $item.state | Should -Be 'Active'
+            $Outcome.Status | Should -Be 'rejected'
+            $Outcome.WorkItems | Should -Be @(8207)
+            Get-DecisionOf 1627 | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'Scenario: Un Task con il work item chiuso non si riprende' {
+        BeforeAll {
+            Invoke-QueueRun @((Direct 1330 @(1628) '2025-12-10T10:00:00Z'), (Direct 1331 @(1629) '2025-12-10T11:00:00Z')) @{
+                1628 = @{ Description = New-TaskAdr 'Chiuso a mano'; PullRequests = @(1330) }
+                1629 = @{ Description = New-TaskAdr 'Rimosso a mano'; PullRequests = @(1331) }
+            } @((Rejection 8208 1628 -State 'Closed'), (Rejection 8209 1629 -State 'Removed'))
+        }
+
+        It 'Allora il Task non viene ripreso' {
+            Get-NewDecisions | Should -BeNullOrEmpty
+            @($Requests | Where-Object { $_.Path -match '/wit/workitems/(1628|1629)$' }) | Should -BeNullOrEmpty
+            $Outcome.Status | Should -Be 'unchanged'
+        }
+    }
+
+    Context 'Scenario: La bozza riprende i Task in coda arrivati nel suo ramo' {
+        BeforeAll {
+            New-QueueRepository
+            Set-RegistrationEnvironment 'Negozio.Infra'
+            $routes = Set-Board @(@{ Repository = 'Negozio.Infra'; Id = 1332; Closed = '2025-12-20T10:00:00Z'; Target = 'staging'; WorkItems = @(1631) }) @{
+                1631 = @{ Description = New-TaskAdr 'Arrivata in staging'; PullRequests = @(1332) }
+            } @(Rejection 8211 1631)
+            $routes["GET /$Project/_apis/git/repositories/Negozio.Infra/refs"] = @{ status = 200; body = @{ value = @(@{ name = 'refs/heads/staging' }) } }
+            Set-AzureDevOpsRoutes $Stub $routes
+            $env:TARGET_BRANCH = 'staging'
+            $env:SOURCE_BRANCH = 'staging'
+            $env:BASE_BRANCH = 'main'
+            try { $script:Outcome = Invoke-Registration }
+            finally { Remove-Item env:TARGET_BRANCH, env:SOURCE_BRANCH, env:BASE_BRANCH -ErrorAction SilentlyContinue }
+        }
+
+        It 'Allora la decisione del Task entra nel corpus della bozza' {
+            $decision = @(Get-DecisionOf 1631)
+            $decision.Count | Should -Be 1
+            [IO.File]::ReadAllText($decision[0].FullName) | Should -Match "(?m)^date: 2025-12-20`n^task: 1631`n^pull-request: 1332$"
+            $Outcome.Status | Should -Be 'registered'
+            (Get-BoardItem 8211).state | Should -Be 'Closed'
+        }
+    }
+
+    Context 'Scenario: Senza Task in coda il passo si comporta come prima' {
+        BeforeAll {
+            Invoke-QueueRun @((Direct 1300 @(1600)), (Direct 1306 @(1606))) @{
+                1600 = @{ Description = New-TaskAdr 'Nella finestra' }
+                1606 = @{ Description = '' }
+            } @()
+        }
+
+        It 'Allora gli esiti sono quelli di oggi per le integrazioni della finestra' {
+            $Outcome.Status | Should -Be 'rejected'
+            $Outcome.Registered | Should -Be @('0004-nella-finestra')
+            $Outcome.WorkItems | Should -Be @(9001)
+            (Get-BoardItem 9001).title | Should -Be 'Decisione del Task 1606 non registrata: decisione tecnica mancante'
+            @((Get-BoardItem 9001).tags) | Should -Be @('decision-rejected:1606')
+            (Get-Text '.decisions-baseline').Trim() | Should -Not -Be $Baseline
+            @($Requests | Where-Object { $_.Method -eq 'PATCH' }) | Should -BeNullOrEmpty
+        }
     }
 }

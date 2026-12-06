@@ -236,6 +236,62 @@ Describe 'Work item per causa con un titolo del flusso precedente (ADR-2237)' {
     }
 }
 
+Describe 'Work item aperti di cause in coda, ritrovati dal titolo (ADR-2398)' {
+    BeforeAll {
+        function New-QueueBoard {
+            $settings = New-FailureBoard
+            $settings.CollectionUri = "$($Board.Endpoint)/organizzazione"
+            $settings.Project = 'Progetto'
+            $settings.AccessToken = 'token'
+            return $settings
+        }
+    }
+
+    It 'restituisce id e titolo dei soli work item aperti del tipo il cui titolo contiene il testo, con o senza tag' {
+        Reset-BoardStub $Board @(
+            @{ id = 3003; type = 'Bug'; state = 'New'; title = 'Decisione del Task 12 non registrata: motivo'; tags = @('decision-rejected:12'); comments = @() }
+            @{ id = 3001; type = 'Bug'; state = 'Active'; title = 'Decisione del Task 11 non registrata in main: motivo'; tags = @(); comments = @() }
+            @{ id = 3002; type = 'Bug'; state = 'Closed'; title = 'Decisione del Task 13 non registrata: motivo'; tags = @(); comments = @() }
+            @{ id = 3004; type = 'Bug'; state = 'Removed'; title = 'Decisione del Task 14 non registrata: motivo'; tags = @(); comments = @() }
+            @{ id = 3005; type = 'Issue'; state = 'New'; title = 'Decisione del Task 15 non registrata: motivo'; tags = @(); comments = @() }
+            @{ id = 3006; type = 'Bug'; state = 'New'; title = 'Un altro guasto'; tags = @(); comments = @() }
+        )
+
+        $found = @(Find-OpenFailureWorkItemsByTitle (New-QueueBoard) 'Decisione del Task')
+
+        $found.Id | Should -Be @(3001, 3003)
+        $found.Title | Should -Be @('Decisione del Task 11 non registrata in main: motivo', 'Decisione del Task 12 non registrata: motivo')
+    }
+
+    It 'legge i titoli a blocchi di 200 work item' {
+        Reset-BoardStub $Board @(1..201 | ForEach-Object { @{ id = 4000 + $_; type = 'Bug'; state = 'New'; title = "Decisione del Task $_ non registrata: motivo"; tags = @(); comments = @() } })
+
+        $found = @(Find-OpenFailureWorkItemsByTitle (New-QueueBoard) 'Decisione del Task')
+
+        $found.Count | Should -Be 201
+        @(Get-BoardRequests $Board | Where-Object { $_.Method -eq 'GET' -and $_.Path -like '*/wit/workitems' }).Count | Should -Be 2
+    }
+
+    It 'senza work item aperti non legge alcun titolo' {
+        Reset-BoardStub $Board
+
+        @(Find-OpenFailureWorkItemsByTitle (New-QueueBoard) 'Decisione del Task') | Should -BeNullOrEmpty
+        @(Get-BoardRequests $Board | Where-Object Method -EQ 'GET') | Should -BeNullOrEmpty
+    }
+
+    It 'cambia il titolo del work item con un commento, e il titolo resta nel limite' {
+        Reset-BoardStub $Board @(@{ id = 3010; type = 'Bug'; state = 'New'; title = 'Decisione del Task 20 non registrata: vecchio motivo'; tags = @(); comments = @() })
+
+        Set-FailureWorkItemTitle (New-QueueBoard) 3010 ('Decisione del Task 20 non registrata: ' + ('nuovo motivo ' * 30)) '<p>nuovi motivi</p>'
+
+        $item = @(Get-BoardWorkItems $Board)[0]
+        $item.title | Should -BeLike 'Decisione del Task 20 non registrata: nuovo motivo*'
+        $item.title.Length | Should -Be 255
+        @($item.comments) | Should -Be @('<p>nuovi motivi</p>')
+        $item.state | Should -Be 'New'
+    }
+}
+
 Describe 'azureBoards-failure-report.yaml (ADR-2237)' {
     BeforeAll { $script:Text = [IO.File]::ReadAllText($Template) -replace "`r`n", "`n" }
 

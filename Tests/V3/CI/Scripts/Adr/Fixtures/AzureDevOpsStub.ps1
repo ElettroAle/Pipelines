@@ -3,7 +3,10 @@
 # Endpoint locale dell'API di Azure DevOps per i test della registrazione delle decisioni. Le risposte
 # stanno in routes.json, una voce "METODO /percorso" (percorso decodificato, senza query) con status e
 # body; una richiesta senza voce riceve 404. Ogni richiesta resta in request-<n>.json con metodo,
-# percorso, query e corpo. Set-AzureDevOpsRoutes sostituisce le voci e azzera le richieste.
+# percorso, query e corpo. Set-AzureDevOpsRoutes sostituisce le voci e azzera le richieste. La voce "board"
+# tiene lo stato dei work item dei rifiuti per le richieste che nessuna voce copre: la query WIQL li ritrova per
+# tipo, tag o testo del titolo e stato, la lettura di piu' work item ne restituisce i titoli, la creazione ne
+# aggiunge uno con l'id successivo e la modifica ne cambia stato, titolo e commenti.
 
 function Start-AzureDevOpsStub {
     $state = Join-Path ([IO.Path]::GetTempPath()) "pester-azure-devops-$(New-Guid)"
@@ -30,9 +33,50 @@ function Start-AzureDevOpsStub {
             $count = @(Get-ChildItem $State -Filter 'request-*.json').Count + 1
             $request = [ordered]@{ method = $context.Request.HttpMethod; path = $path; query = $context.Request.Url.Query; body = $body }
             [IO.File]::WriteAllText((Join-Path $State "request-$count.json"), ($request | ConvertTo-Json -Depth 5))
-            $routes = Get-Content -Raw (Join-Path $State 'routes.json') | ConvertFrom-Json -AsHashtable
-            $route = $routes["$($context.Request.HttpMethod) $path"]
-            if (-not $route) { $route = @{ status = 404; body = @{ message = "no route for $($context.Request.HttpMethod) $path" } } }
+            $routesFile = Join-Path $State 'routes.json'
+            $routes = Get-Content -Raw $routesFile | ConvertFrom-Json -AsHashtable
+            $method = $context.Request.HttpMethod
+            $route = $routes["$method $path"]
+            $board = $routes['board']
+            if (-not $route -and $board) {
+                $items = @($board.items | Where-Object { $_ })
+                if ($method -eq 'POST' -and $path -match '/_apis/wit/wiql$') {
+                    $query = ($body | ConvertFrom-Json).query
+                    $type = [regex]::Match($query, "\[System\.WorkItemType\] = '([^']*)'").Groups[1].Value
+                    $tag = [regex]::Match($query, "\[System\.Tags\] CONTAINS '([^']*)'").Groups[1].Value
+                    $title = [regex]::Match($query, "\[System\.Title\] CONTAINS '([^']*)'").Groups[1].Value.Replace("''", "'")
+                    $excluded = @([regex]::Matches($query, "\[System\.State\] <> '([^']*)'") | ForEach-Object { $_.Groups[1].Value })
+                    $found = @($items | Where-Object { $_.type -eq $type -and (($tag -and @($_.tags) -contains $tag) -or ($title -and "$($_.title)".Contains($title))) -and $excluded -notcontains $_.state })
+                    $route = @{ status = 200; body = @{ workItems = @($found | Sort-Object { $_.id } | ForEach-Object { @{ id = $_.id } }) } }
+                }
+                elseif ($method -eq 'GET' -and $path -match '/_apis/wit/workitems$') {
+                    $ids = @([regex]::Match($context.Request.Url.Query, '[?&]ids=([^&]*)').Groups[1].Value -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+                    $route = @{ status = 200; body = @{ value = @($items | Where-Object { $ids -contains $_.id } | ForEach-Object { @{ id = $_.id; fields = @{ 'System.Title' = "$($_.title)" } } }) } }
+                }
+                elseif ($method -eq 'POST' -and $path -match '/_apis/wit/workitems/\$(.+)$') {
+                    $operations = @($body | ConvertFrom-Json)
+                    $field = { param($name) ($operations | Where-Object path -EQ "/fields/$name").value }
+                    $id = [int]$board.next
+                    $board.next = $id + 1
+                    $board.items = @($items) + @(@{ id = $id; type = $Matches[1]; state = 'New'; title = (& $field 'System.Title'); tags = @("$(& $field 'System.Tags')" -split ';\s*' | Where-Object { $_ }); comments = @() })
+                    [IO.File]::WriteAllText($routesFile, (ConvertTo-Json -InputObject $routes -Depth 20))
+                    $route = @{ status = 200; body = @{ id = $id } }
+                }
+                elseif ($method -eq 'PATCH' -and $path -match '/_apis/wit/workitems/(\d+)$') {
+                    $target = [int]$Matches[1]
+                    $item = $items | Where-Object { $_.id -eq $target } | Select-Object -First 1
+                    if ($item) {
+                        foreach ($operation in @($body | ConvertFrom-Json)) {
+                            if ($operation.path -eq '/fields/System.State') { $item.state = $operation.value }
+                            if ($operation.path -eq '/fields/System.Title') { $item.title = $operation.value }
+                            if ($operation.path -eq '/fields/System.History') { $item.comments = @($item.comments) + $operation.value }
+                        }
+                        [IO.File]::WriteAllText($routesFile, (ConvertTo-Json -InputObject $routes -Depth 20))
+                        $route = @{ status = 200; body = @{ id = $target } }
+                    }
+                }
+            }
+            if (-not $route) { $route = @{ status = 404; body = @{ message = "no route for $method $path" } } }
             $payload = $route.body | ConvertTo-Json -Depth 20 -Compress
             $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
             $context.Response.StatusCode = [int]$route.status
@@ -70,22 +114,30 @@ function Get-AzureDevOpsRequests($Stub) {
         })
 }
 
+# I work item dei rifiuti della board locale, come li ha la voce "board": id, tipo, stato, titolo, tag e commenti.
+function Get-AzureDevOpsBoard($Stub) {
+    $routes = Get-Content -Raw (Join-Path $Stub.State 'routes.json') | ConvertFrom-Json
+    return @($routes.board.items)
+}
+
 # Le voci di una board e dei suoi repository sorgente, descritti per integrazione:
-#   Integrations: @{ Repository; Id; Closed; DevelopmentBranch; Merged = @(@{ Id; WorkItems; Target }) }
-#     senza DevelopmentBranch la PR va nel ramo principale e porta i suoi WorkItems
-#   WorkItems: @{ <id> = @{ Type; Title; Description; Format } }
+#   Integrations: @{ Repository; Id; Closed; Target; DevelopmentBranch; Merged = @(@{ Id; WorkItems; Target; Closed }) }
+#     senza DevelopmentBranch la PR va nel ramo Target (main di default) e porta i suoi WorkItems
+#   WorkItems: @{ <id> = @{ Type; Title; Description; Format; PullRequests } }, PullRequests le PR collegate al Task
+#   PullRequests: le PR lette per numero oltre a quelle delle integrazioni, @{ Id; Repository; Target; Closed; Status }
 #   Repositories: i repository sorgente senza integrazioni, con l'elenco delle PR vuoto
-#   OpenWorkItems: i work item aperti che la query WIQL dei rifiuti trova, ognuno modificabile
-function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hashtable]$WorkItems, [string[]]$Repositories = @(), [int]$NextWorkItem = 9001, [int[]]$OpenWorkItems = @()) {
+#   OpenWorkItems: i work item dei rifiuti gia' sulla board, @{ Id; Title; Tags; State } oppure il solo id
+function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hashtable]$WorkItems, [string[]]$Repositories = @(), [int]$NextWorkItem = 9001, [object[]]$OpenWorkItems = @(), [object[]]$PullRequests = @()) {
     $routes = @{ "GET /$Project/_apis/git/repositories" = @{ status = 200; body = @{ value = @() } } }
     foreach ($repository in $Repositories) { $routes["GET /$Project/_apis/git/repositories/$repository/pullrequests"] = @{ status = 200; body = @{ value = @() } } }
     foreach ($group in ($Integrations | Group-Object { $_.Repository })) {
         $repository = $group.Name
         $routes["GET /$Project/_apis/git/repositories/$repository/pullrequests"] = @{ status = 200; body = @{ value = @($group.Group | ForEach-Object {
-                        @{ pullRequestId = $_.Id; closedDate = $_.Closed; status = 'completed'; targetRefName = 'refs/heads/main'; repository = @{ name = $repository } }
+                        @{ pullRequestId = $_.Id; closedDate = $_.Closed; status = 'completed'; targetRefName = "refs/heads/$(Get-IntegrationTarget $_)"; repository = @{ name = $repository } }
                     }) }
         }
         foreach ($integration in $group.Group) {
+            $routes["GET /$Project/_apis/git/pullrequests/$($integration.Id)"] = @{ status = 200; body = @{ pullRequestId = $integration.Id; status = 'completed'; closedDate = $integration.Closed; targetRefName = "refs/heads/$(Get-IntegrationTarget $integration)"; repository = @{ name = $repository } } }
             if (-not $integration.DevelopmentBranch) {
                 $routes["GET /$Project/_apis/git/repositories/$repository/pullRequests/$($integration.Id)/workitems"] = @{ status = 200; body = @{ value = @($integration.WorkItems | ForEach-Object { @{ id = "$_" } }) } }
                 continue
@@ -97,23 +149,40 @@ function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hasht
             }
             foreach ($merged in $integration.Merged) {
                 $target = if ($merged.Target) { $merged.Target } else { $integration.DevelopmentBranch }
-                $routes["GET /$Project/_apis/git/pullrequests/$($merged.Id)"] = @{ status = 200; body = @{ pullRequestId = $merged.Id; status = 'completed'; targetRefName = "refs/heads/$target"; repository = @{ name = $repository } } }
+                $closed = if ($merged.Closed) { $merged.Closed } else { ([DateTimeOffset]$integration.Closed).AddDays(-1).ToString('o') }
+                $routes["GET /$Project/_apis/git/pullrequests/$($merged.Id)"] = @{ status = 200; body = @{ pullRequestId = $merged.Id; status = 'completed'; closedDate = $closed; targetRefName = "refs/heads/$target"; repository = @{ name = $repository } } }
                 $routes["GET /$Project/_apis/git/repositories/$repository/pullRequests/$($merged.Id)/workitems"] = @{ status = 200; body = @{ value = @($merged.WorkItems | ForEach-Object { @{ id = "$_" } }) } }
             }
         }
+    }
+    foreach ($pullRequest in $PullRequests) {
+        $status = if ($pullRequest.Status) { $pullRequest.Status } else { 'completed' }
+        $routes["GET /$Project/_apis/git/pullrequests/$($pullRequest.Id)"] = @{ status = 200; body = @{ pullRequestId = $pullRequest.Id; status = $status; closedDate = $pullRequest.Closed; targetRefName = "refs/heads/$($pullRequest.Target)"; repository = @{ name = $pullRequest.Repository } } }
     }
     foreach ($id in $WorkItems.Keys) {
         $item = $WorkItems[$id]
         $type = if ($item.Type) { $item.Type } else { 'Task' }
         $format = if ($item.Format) { $item.Format } else { 'markdown' }
+        $relations = @(@($item.PullRequests) | Where-Object { $_ } | ForEach-Object {
+                @{ rel = 'ArtifactLink'; url = "vstfs:///Git/PullRequestId/progetto-guid%2Frepository-guid%2F$_"; attributes = @{ name = 'Pull Request' } }
+            }) + @(@{ rel = 'System.LinkTypes.Hierarchy-Reverse'; url = 'http://board/_apis/wit/workItems/1'; attributes = @{ name = 'Parent' } })
         $routes["GET /$Project/_apis/wit/workitems/$id"] = @{ status = 200; body = @{
                 id = [int]$id; fields = @{ 'System.WorkItemType' = $type; 'System.Title' = "$($item.Title)"; 'System.Description' = "$($item.Description)" }
                 multilineFieldsFormat = @{ 'System.Description' = $format }
+                relations = $relations
             }
         }
     }
-    $routes["POST /$Project/_apis/wit/workitems/`$Bug"] = @{ status = 200; body = @{ id = $NextWorkItem } }
-    $routes["POST /$Project/_apis/wit/wiql"] = @{ status = 200; body = @{ workItems = @($OpenWorkItems | ForEach-Object { @{ id = $_ } }) } }
-    foreach ($id in $OpenWorkItems) { $routes["PATCH /$Project/_apis/wit/workitems/$id"] = @{ status = 200; body = @{ id = $id } } }
+    $items = @($OpenWorkItems | ForEach-Object {
+            $open = if ($_ -is [hashtable]) { $_ } else { @{ Id = [int]$_ } }
+            $state = if ($open.State) { $open.State } else { 'Active' }
+            @{ id = [int]$open.Id; type = 'Bug'; state = $state; title = "$($open.Title)"; tags = @(@($open.Tags) | Where-Object { $_ }); comments = @() }
+        })
+    $routes['board'] = @{ next = $NextWorkItem; items = $items }
     return $routes
+}
+
+function Get-IntegrationTarget($Integration) {
+    if ($Integration.Target) { return $Integration.Target }
+    return 'main'
 }

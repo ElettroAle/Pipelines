@@ -366,6 +366,7 @@ La board è locale e con stato (`Fixtures/BoardStub.ps1`): work item, commenti, 
 | Suite | Scenario testato |
 |---|---|
 | Un guasto che si ripete | Un solo Bug per causa aggiornato a ogni run fallita e chiuso alla prima run riuscita; cause diverse con work item diversi; un errore della board non ferma il job |
+| Work item aperti di cause in coda | Work item aperti del tipo ritrovati dal testo del titolo, con id e titolo, letti a blocchi di 200; titolo cambiato con un commento, nel limite di lunghezza |
 
 #### `ScenarioCoverage.Tests.ps1` (14 suite, 25 test)
 
