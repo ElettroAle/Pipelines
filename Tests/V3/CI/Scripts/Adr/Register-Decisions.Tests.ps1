@@ -391,6 +391,48 @@ Describe 'Register-Decisions' {
         @(Get-NewDecisions).Name | Should -Be @('0004-chiusura-mancata.md')
     }
 
+    It 'riprende i Task in coda leggendo solo le PR dei repository sorgente, risolti una volta per run (ADR-2398)' {
+        $script:Repository = New-DecisionsRepository
+        Set-RegistrationEnvironment
+        Set-Board @((Direct 1340 @(1640) '2025-12-10T10:00:00Z'), (Direct 1341 @(1641) '2025-12-11T10:00:00Z')) @{
+            1640 = @{ Description = New-TaskAdr 'Con una PR della wiki'; PullRequests = @(@{ Id = 1399; Repository = 'Negozio.wiki' }, 1340) }
+            1641 = @{ Description = New-TaskAdr 'Solo sorgenti'; PullRequests = @(1341) }
+        } @(
+            @{ Id = 8240; Title = 'Decisione del Task 1640 non registrata: decisione non in Markdown'; Tags = @('decision-rejected:1640') }
+            @{ Id = 8241; Title = 'Decisione del Task 1641 non registrata: decisione non in Markdown'; Tags = @('decision-rejected:1641') }
+        ) | Out-Null
+
+        $outcome = Invoke-Registration
+
+        $outcome.Status | Should -Be 'registered'
+        $outcome.Registered | Should -Be @('0004-con-una-pr-della-wiki', '0005-solo-sorgenti')
+        $requests = @(Get-AzureDevOpsRequests $Stub)
+        @($requests | Where-Object Path -Like '*/git/pullrequests/1399') | Should -BeNullOrEmpty -Because 'una PR di un repository che non e'' una sorgente non si legge'
+        @($requests | Where-Object Path -EQ "/$Project/_apis/git/repositories").Count | Should -Be 2 -Because 'una lettura per l''istante del server e una per gli id delle sorgenti'
+    }
+
+    It 'salta con un avviso il Task in coda che la board non trova, lo lascia in coda e registra gli altri (ADR-2398)' {
+        $script:Repository = New-DecisionsRepository
+        Set-RegistrationEnvironment
+        Set-Board @(Direct 1343 @(1643) '2025-12-12T10:00:00Z') @{
+            1643 = @{ Description = New-TaskAdr 'Trovato'; PullRequests = @(1343) }
+        } @(
+            @{ Id = 8242; Title = 'Decisione del Task 1642 non registrata: decisione non in Markdown'; Tags = @('decision-rejected:1642') }
+            @{ Id = 8243; Title = 'Decisione del Task 1643 non registrata: decisione non in Markdown'; Tags = @('decision-rejected:1643') }
+        ) | Out-Null
+
+        $outcome = Invoke-Registration 6>&1
+        $warnings = @($outcome | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { "$_" })
+        $result = $outcome | Where-Object { $_ -is [hashtable] }
+
+        $result.Status | Should -Be 'registered'
+        $result.Registered | Should -Be @('0004-trovato')
+        $warnings | Should -Contain '##vso[task.logissue type=warning]Task 1642 in coda non trovato sulla board: resta in coda'
+        $item = Get-AzureDevOpsBoard $Stub | Where-Object id -EQ 8242
+        $item.state | Should -Be 'Active'
+        @($item.comments) | Should -BeNullOrEmpty
+    }
+
     It 'ricava il nome dal titolo del Task se l''ADR non ha un titolo, senza accenti' {
         ConvertTo-Slug 'Perché l''identità è unica' | Should -Be 'perche-l-identita-e-unica'
         ConvertTo-Slug '!!!' | Should -Be 'decisione'

@@ -195,12 +195,25 @@ function Get-Integrations($Settings, [hashtable]$Branches, [DateTimeOffset]$From
     return @($integrations | Sort-Object Closed, PullRequest)
 }
 
-function Get-LinkedPullRequests($Item) {
-    return @(@($Item.relations) | Where-Object { $_.rel -eq 'ArtifactLink' -and "$($_.url)" -match $PullRequestLinkPattern } |
-        ForEach-Object { [int](([uri]::UnescapeDataString("$($_.url)") -split '/')[-1]) } | Sort-Object -Unique)
+# Gli id dei repository sorgente. Una PR di un altro repository non porta un'integrazione e non si legge: l'identita'
+# della build puo' non avere accesso al suo repository.
+function Get-SourceRepositoryIds($Settings) {
+    $repositories = @((Invoke-DevOpsApi $Settings 'git/repositories').Body.value)
+    return @(foreach ($source in $Settings.Sources) {
+            $repository = $repositories | Where-Object name -EQ $source.Name | Select-Object -First 1
+            if (-not $repository) { throw "repository sorgente $($source.Name) non trovato" }
+            "$($repository.id)".ToLowerInvariant()
+        })
 }
 
-function Get-Task($Settings, [int]$Id) {
+# Il link di una PR e' vstfs:///Git/PullRequestId/<progetto>/<repository>/<numero>, codificato.
+function Get-LinkedPullRequests($Item, [string[]]$Repositories) {
+    $links = @(@($Item.relations) | Where-Object { $_.rel -eq 'ArtifactLink' -and "$($_.url)" -match $PullRequestLinkPattern } |
+        ForEach-Object { , ([uri]::UnescapeDataString("$($_.url)") -split '/') })
+    return @($links | Where-Object { $Repositories -contains $_[-2].ToLowerInvariant() } | ForEach-Object { [int]$_[-1] } | Sort-Object -Unique)
+}
+
+function Get-Task($Settings, [int]$Id, [string[]]$Repositories = @()) {
     $item = (Invoke-DevOpsApi $Settings "wit/workitems/$Id`?`$expand=relations").Body
     if ($item.fields.'System.WorkItemType' -ne 'Task') { return $null }
     $format = if ($item.multilineFieldsFormat) { "$($item.multilineFieldsFormat.'System.Description')" } else { 'html' }
@@ -209,7 +222,7 @@ function Get-Task($Settings, [int]$Id) {
         Title        = "$($item.fields.'System.Title')"
         Description  = "$($item.fields.'System.Description')"
         IsMarkdown   = $format -eq 'markdown'
-        PullRequests = Get-LinkedPullRequests $item
+        PullRequests = Get-LinkedPullRequests $item $Repositories
     }
 }
 
@@ -457,12 +470,24 @@ function Test-TaskHandled($Run, [int]$Task) {
     return $Run.Seen.ContainsKey($Task) -or $Run.Corpus.Tasks.ContainsKey($Task)
 }
 
+# Un Task in coda che la board non trova resta in coda: il suo work item resta aperto finche' qualcuno lo chiude.
+function Get-QueuedTask($Settings, [int]$Id, [string[]]$Repositories) {
+    try { return Get-Task $Settings $Id $Repositories }
+    catch {
+        if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+        Write-Host "##vso[task.logissue type=warning]Task $Id in coda non trovato sulla board: resta in coda"
+        return $null
+    }
+}
+
 # Un Task in coda la cui integrazione non e' ancora nel ramo di integrazione della run resta per la run del suo ramo.
 function Get-QueuedTasks($Settings, $Run, [hashtable]$Branches, [DateTimeOffset]$Now) {
     $queue = Get-RejectionQueue $Settings
-    $queued = foreach ($id in @($queue.Keys)) {
-        if (Test-TaskHandled $Run $id) { continue }
-        $task = Get-Task $Settings $id
+    $pending = @($queue.Keys | Where-Object { -not (Test-TaskHandled $Run $_) })
+    if (-not $pending) { return @() }
+    $repositories = Get-SourceRepositoryIds $Settings
+    $queued = foreach ($id in $pending) {
+        $task = Get-QueuedTask $Settings $id $repositories
         if (-not $task) { continue }
         $integration = Get-TaskIntegration $Settings $Branches $task $Now
         if ($integration) { [pscustomobject]@{ Task = $task; Integration = $integration; WorkItems = @($queue[$id]) } }

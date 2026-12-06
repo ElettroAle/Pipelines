@@ -123,7 +123,8 @@ function Get-AzureDevOpsBoard($Stub) {
 # Le voci di una board e dei suoi repository sorgente, descritti per integrazione:
 #   Integrations: @{ Repository; Id; Closed; Target; DevelopmentBranch; Merged = @(@{ Id; WorkItems; Target; Closed }) }
 #     senza DevelopmentBranch la PR va nel ramo Target (main di default) e porta i suoi WorkItems
-#   WorkItems: @{ <id> = @{ Type; Title; Description; Format; PullRequests } }, PullRequests le PR collegate al Task
+#   WorkItems: @{ <id> = @{ Type; Title; Description; Format; PullRequests } }, PullRequests le PR collegate al Task:
+#     il numero di una PR delle integrazioni o di PullRequests, oppure @{ Id; Repository } per una PR di un altro repository
 #   PullRequests: le PR lette per numero oltre a quelle delle integrazioni, @{ Id; Repository; Target; Closed; Status }
 #   Repositories: i repository sorgente senza integrazioni, con l'elenco delle PR vuoto
 #   OpenWorkItems: i work item dei rifiuti gia' sulla board, @{ Id; Title; Tags; State } oppure il solo id
@@ -159,12 +160,21 @@ function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hasht
         $status = if ($pullRequest.Status) { $pullRequest.Status } else { 'completed' }
         $routes["GET /$Project/_apis/git/pullrequests/$($pullRequest.Id)"] = @{ status = 200; body = @{ pullRequestId = $pullRequest.Id; status = $status; closedDate = $pullRequest.Closed; targetRefName = "refs/heads/$($pullRequest.Target)"; repository = @{ name = $pullRequest.Repository } } }
     }
+    $repositoryOf = @{}
+    foreach ($integration in $Integrations) {
+        $repositoryOf[[int]$integration.Id] = $integration.Repository
+        foreach ($merged in @($integration.Merged | Where-Object { $_ })) { $repositoryOf[[int]$merged.Id] = $integration.Repository }
+    }
+    foreach ($pullRequest in $PullRequests) { $repositoryOf[[int]$pullRequest.Id] = $pullRequest.Repository }
+    $names = @(@($Repositories) + @($repositoryOf.Values) | Where-Object { $_ } | Sort-Object -Unique)
+    $routes["GET /$Project/_apis/git/repositories"] = @{ status = 200; body = @{ value = @($names | ForEach-Object { @{ id = Get-RepositoryId $_; name = $_ } }) } }
     foreach ($id in $WorkItems.Keys) {
         $item = $WorkItems[$id]
         $type = if ($item.Type) { $item.Type } else { 'Task' }
         $format = if ($item.Format) { $item.Format } else { 'markdown' }
         $relations = @(@($item.PullRequests) | Where-Object { $_ } | ForEach-Object {
-                @{ rel = 'ArtifactLink'; url = "vstfs:///Git/PullRequestId/progetto-guid%2Frepository-guid%2F$_"; attributes = @{ name = 'Pull Request' } }
+                $link = if ($_ -is [hashtable]) { $_ } else { @{ Id = [int]$_; Repository = $repositoryOf[[int]$_] } }
+                @{ rel = 'ArtifactLink'; url = "vstfs:///Git/PullRequestId/progetto-guid%2F$(Get-RepositoryId $link.Repository)%2F$($link.Id)"; attributes = @{ name = 'Pull Request' } }
             }) + @(@{ rel = 'System.LinkTypes.Hierarchy-Reverse'; url = 'http://board/_apis/wit/workItems/1'; attributes = @{ name = 'Parent' } })
         $routes["GET /$Project/_apis/wit/workitems/$id"] = @{ status = 200; body = @{
                 id = [int]$id; fields = @{ 'System.WorkItemType' = $type; 'System.Title' = "$($item.Title)"; 'System.Description' = "$($item.Description)" }
@@ -180,6 +190,11 @@ function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hasht
         })
     $routes['board'] = @{ next = $NextWorkItem; items = $items }
     return $routes
+}
+
+# L'id di un repository, stabile per nome come un GUID di Azure Repos.
+function Get-RepositoryId([string]$Name) {
+    return [guid]::new([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes("$Name"))).ToString()
 }
 
 function Get-IntegrationTarget($Integration) {
