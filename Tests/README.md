@@ -21,7 +21,7 @@ Tests/
     │   │   └── Fixtures/Documentation/  # Documento valido e template arc42 italiano ufficiale, usati dai test della documentazione
     │   ├── Adr/                # Test-AdrCorpus, Test-DecisionClasses, Repair-DecisionClasses, TaskDecision
     │   ├── Arc42/              # Test-Arc42Document, Publish-Arc42Wiki, PlantUml
-    │   ├── AzureBoards/        # Test-PullRequestSources, PullRequestSourcesTemplates, FailureReport (board con stato in Fixtures/BoardStub.ps1)
+    │   ├── AzureBoards/        # Test-PullRequestSources, PullRequestSourcesTemplates
     │   │   └── Fixtures/       # Letture di un Word e di un PDF di Chrome: titoli numerati, indice, testo, link, immagini
     │   ├── Pandoc/             # Pandoc
     │   ├── Browser/            # Browser
@@ -334,14 +334,14 @@ degli entry point `quality-arc42` e `quality-docs`.
 
 Le sorgenti sono i moduli Terraform, le specifiche OpenAPI e il Taskfile finti di `Fixtures/ReferenceFixture.ps1`;
 la wiki e' un repository git locale con un origin bare; la board e' l'endpoint locale di Azure DevOps di
-`Adr/Fixtures/AzureDevOpsStub.ps1`. terraform-docs si scarica alla prima esecuzione (`TERRAFORM_DOCS_PATH` lo evita).
+`Adr/Fixtures/AzureDevOpsStub.ps1`, che conserva le richieste per mostrare che la pubblicazione non ne manda. terraform-docs si scarica alla prima esecuzione (`TERRAFORM_DOCS_PATH` lo evita).
 
 | Suite | Scenario testato |
 |---|---|
-| Reference generata dal codice | Pagina di ogni modulo con variabili e output descritti e l'elenco delle risorse; pagina di ogni API con endpoint, parametri, risposte e descrizione; comandi con descrizione e parametri; release notes nella pagina radice; risorsa senza descrizione elencata e fuori dal Bug; prima menzione di modulo, API e task nelle pagine sotto le radici indicate |
-| Reference che cambia con il codice | Variabile aggiunta, endpoint aggiunto, task tolto con un commit della generazione; voce senza descrizione (variabile, endpoint, task) che apre un Bug con la voce e il repository |
+| Reference generata dal codice | Pagina di ogni modulo con variabili e output descritti e l'elenco delle risorse; pagina di ogni API con endpoint, parametri, risposte e descrizione; comandi con descrizione e parametri; release notes nella pagina radice; risorsa senza descrizione elencata e fuori dalle voci senza descrizione; prima menzione di modulo, API e task nelle pagine sotto le radici indicate |
+| Reference che cambia con il codice | Variabile aggiunta, endpoint aggiunto, task tolto con un commit della generazione; voce senza descrizione (variabile, endpoint, task) che fa fallire la pubblicazione nominando la voce e il repository, senza commit nella wiki e senza richieste alla board |
 | Scrittura della reference nella wiki | Generazione senza cambiamenti senza commit, resto della wiki e ordine della radice, indice delle voci, pagina tolta dal codice, push ripetuto sopra il commit nuovo, specifica assente, wiki non indicata |
-| Bug delle voci senza descrizione | Bug aperto riscritto, ricerca per tipo senza i work item chiusi, descrizione per un tipo diverso da Bug, repository in regola che non tocca la board |
+| Voci della reference senza descrizione fanno fallire la pubblicazione | Output di un modulo senza descrizione: il passo fallisce elencando la voce con il repository, la wiki resta com'e', nessuna richiesta alla board |
 | `ReferenceLinks.ps1` | Prima menzione, nome piu' lungo, parole intere, titoli, blocchi di codice, link, immagini e tag lasciati, codice in linea esatto, idempotenza, indice |
 | `ReferenceSources.ps1` | Taskfile con include piatti e con spazio dei nomi, task interni, descrizioni, parametri; endpoint ordinati, riferimenti risolti; moduli letti con terraform-docs, senza fonti dati; errori di lettura |
 | Template | Script di `dotnet-openapi-publish.yaml` che raccoglie le specifiche e fallisce su una assente; `openApiDocuments` in `GitFlow/publish-dotNet.yaml`; variabili di `reference-publish.yaml` uguali a quelle lette dallo script; variabili di `reference-verify.yaml` uguali a quelle lette dallo script, checkout di `quality-reference.yaml` e parametri inoltrati; `referenceRoot` nella pubblicazione arc42 |
@@ -368,15 +368,17 @@ della run si apre con `Publish-PullRequest.ps1` verso l'endpoint locale di Azure
 |---|---|
 | Un documento, una run, una PR | Main riceve esattamente il lavoro di staging senza stesure del modello; un cambio dei template non respinge le PR aperte; un file generato modificato a mano fa fallire il gate con il nome del file |
 | Sorgenti, promozione e verifica | Alberi e impronte dei file generati in `.document-sources`; bozza copiata nel checkout senza PR; ostacoli alla promozione; file generati in più, in meno o cambiati senza il file delle sorgenti; nessun passo del documento apre PR o rami |
+| Una run fallita non apre work item | Nei file versionati di `V3/CI/Scripts` e `V3/CI/Common` nessuna chiamata che crea, aggiorna o chiude work item (contenuto json-patch, creazione per tipo, campo dello stato, Azure CLI) |
 
-#### `FailureReport.Tests.ps1`
+#### `Register-Decisions.Tests.ps1` e `Update-Documentation.Tests.ps1`
 
-La board è locale e con stato (`Fixtures/BoardStub.ps1`): work item, commenti, stati e timeline della build.
+La board è l'endpoint locale di Azure DevOps di `Adr/Fixtures/AzureDevOpsStub.ps1`, che conserva le richieste; il
+modello linguistico è l'endpoint locale di `LanguageModel/Fixtures/ModelEndpointStub.ps1`.
 
 | Suite | Scenario testato |
 |---|---|
-| Un guasto che si ripete | Un solo Bug per causa aggiornato a ogni run fallita e chiuso alla prima run riuscita; cause diverse con work item diversi; un errore della board non ferma il job |
-| Work item aperti di cause in coda | Work item aperti del tipo ritrovati dal testo del titolo, con id e titolo, letti a blocchi di 200; titolo cambiato con un commento, nel limite di lunghezza |
+| Una decisione non valida fa fallire la run | Decisione respinta dalla verifica della PR o del corpus: passo fallito con il Task, la PR e i motivi, corpus e punto di partenza invariati, nessuna richiesta che crea, modifica, chiude o cerca work item; il Task corretto entra alla run successiva; work item aperti di rifiuto ignorati, solo le integrazioni della finestra |
+| Stesure tutte scartate fanno fallire la run | Passo fallito con i motivi dell'ultima stesura, nessuna richiesta alla board, esito non salvato né nel checkout né sul ramo delle stesure e cambiamento ritentato alla run dopo; esito `rejected` salvato da una run precedente, sul ramo delle stesure o nel ramo di destinazione, non ripreso |
 
 #### `ScenarioCoverage.Tests.ps1` (14 suite, 25 test)
 

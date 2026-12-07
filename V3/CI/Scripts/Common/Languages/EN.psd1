@@ -178,7 +178,5 @@
         MissingVariable = 'the variable `{0}` of the module `{1}`'; MissingOutput = 'the output `{0}` of the module `{1}`'
         MissingEndpoint = 'the endpoint `{0}` of the API `{1}`'; MissingTask = 'the task `{0}`'
         MissingDescription = '{0}: {1} without description'
-        BugTitle = 'Reference of {0}: entries without description'
-        BugText = 'The reference generated from the code of {0} has entries without description. They are described in the code: the Bug is updated at every generation until the list is empty.'
     }
 }

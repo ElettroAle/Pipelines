@@ -6,12 +6,11 @@
 # verifiche della documentazione giudicano ogni stesura, e una stesura che porta rilievi nuovi torna al modello con i
 # motivi dello scarto. Il testo registra l'impronta del cambiamento che ha documentato: se il documento del ramo di
 # destinazione porta la stessa impronta, il passo ne riprende il testo senza chiamare il modello, cosi' il lavoro
-# pagato non si ripaga. Il passo non apre PR: la PR della run porta i documenti. Un rifiuto a ogni stesura ha un solo
-# work item per ramo di destinazione, aggiornato a ogni run e chiuso quando un aggiornamento riesce.
+# pagato non si ripaga. Il passo non apre PR: la PR della run porta i documenti. Un rifiuto a ogni stesura fa fallire
+# il passo con i motivi dell'ultima stesura e non si salva, cosi' la run successiva ritenta lo stesso cambiamento.
 
 . "$PSScriptRoot/../LanguageModel/LanguageModel.ps1"
 . "$PSScriptRoot/../Common/DocumentLanguage.ps1"
-. "$PSScriptRoot/../AzureBoards/FailureWorkItems.ps1"
 . "$PSScriptRoot/../Common/SideBranchStore.ps1"
 
 $DefaultVerifications = @('Adr/Test-AdrCorpus.ps1', 'Arc42/Test-Arc42Document.ps1', 'Documentation/Test-Documentation.ps1', 'Mermaid/Test-MermaidDiagrams.ps1', 'Mermaid/Test-DiagramFlows.ps1')
@@ -76,7 +75,6 @@ function Get-UpdateSettings {
         StyleGuide         = Get-Setting $env:STYLE_GUIDE ''
         OriginDirectory    = Get-Setting $env:DOCS_UPDATE_ORIGIN_DIRECTORY ''
         DescriptionFile    = Get-Setting $env:DOCS_UPDATE_DESCRIPTION_FILE ''
-        WorkItemType       = Get-Setting $env:DOCS_UPDATE_WORK_ITEM_TYPE 'Bug'
         Provider           = $env:DOCS_UPDATE_PROVIDER
         Endpoint           = Get-Setting $env:DOCS_UPDATE_ENDPOINT ''
         Model              = $env:DOCS_UPDATE_MODEL
@@ -149,6 +147,11 @@ function Get-Change($Settings) {
     return @{ Files = $files; Text = $text; Fingerprint = Get-ContentFingerprint $text; Subjects = $files }
 }
 
+# Un rifiuto salvato da una run precedente non si riprende: il cambiamento si ritenta con una stesura nuova.
+function Test-ResumableRecord($Record) {
+    return "$($Record.status)" -ne 'rejected'
+}
+
 function Read-DocumentedChange($Settings) {
     $target = Get-BranchReference $Settings.TargetBranch
     if (-not $target) { return $null }
@@ -158,6 +161,7 @@ function Read-DocumentedChange($Settings) {
     $global:LASTEXITCODE = 0
     if (-not $found) { return $null }
     $record = (Invoke-UpdateGit show $object) -join "`n" | ConvertFrom-Json
+    if (-not (Test-ResumableRecord $record)) { return $null }
     return @{ Reference = $target; Source = "da $($Settings.TargetBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
 }
 
@@ -189,7 +193,7 @@ function Read-StoredChange($Settings, $Change) {
     $reference = Update-SideStore $Settings.ChangesBranch
     foreach ($folder in Get-StoredEntries $reference $Settings.TargetBranch) {
         $record = Read-StoredRecord $reference "$folder/$StoredRecord"
-        if (-not $record -or "$($record.change)" -ne $Change.Fingerprint) { continue }
+        if (-not $record -or "$($record.change)" -ne $Change.Fingerprint -or -not (Test-ResumableRecord $record)) { continue }
         return @{ Reference = "${reference}:$folder"; Source = "dal ramo $($Settings.ChangesBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
     }
     return $null
@@ -438,35 +442,6 @@ function Write-Update($Settings, $Client, $Change, $Origin, $Documents, [string]
     return @{ Status = 'rejected'; Rejections = $rejections }
 }
 
-function ConvertTo-HtmlText([string]$Text) {
-    return [Net.WebUtility]::HtmlEncode($Text)
-}
-
-function Get-RejectionSteps($Origin, $Change, [string[]]$Rejections) {
-    $files = @($Change.Subjects | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
-    $reasons = @($Rejections | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join ''
-    return "<p>Cambiamento da documentare: $(ConvertTo-HtmlText $Origin.Label)</p><p>File del cambiamento:</p><ul>$files</ul>" +
-    "<p>Motivi del rifiuto dell'ultima stesura:</p><ul>$reasons</ul>"
-}
-
-# Il documento respinto e' la stessa causa su ogni ramo. I work item aperti prima del tag hanno solo il titolo, che
-# inizia cosi'.
-$RejectionTag = 'documentation-rejected'
-
-function Get-RejectionLegacyTitle($Settings) {
-    return "Documentazione non aggiornata in $($Settings.TargetBranch):"
-}
-
-function New-RejectionWorkItem($Settings, $Origin, $Change, [string[]]$Rejections) {
-    $title = "$(Get-RejectionLegacyTitle $Settings) $($Origin.Label)"
-    return (Publish-FailureWorkItem (New-FailureBoard $Settings.WorkItemType) $RejectionTag $title (Get-RejectionSteps $Origin $Change $Rejections) -LegacyTitle (Get-RejectionLegacyTitle $Settings)).Id
-}
-
-function Close-RejectionWorkItems($Settings, [string]$Summary) {
-    $html = "<p>La documentazione di $(ConvertTo-HtmlText $Settings.TargetBranch) e' aggiornata: $(ConvertTo-HtmlText $Summary)</p>"
-    Close-FailureWorkItemsQuietly (New-FailureBoard $Settings.WorkItemType) $RejectionTag $html (Get-RejectionLegacyTitle $Settings) | Out-Null
-}
-
 function Save-Description($Settings, [string]$Text) {
     if (-not $Settings.DescriptionFile) { return }
     $path = Get-FullPath $Settings.DescriptionFile
@@ -493,32 +468,24 @@ function Complete-Update($Settings, $Result, $Origin, $Change, $Documents) {
         'empty' {
             Save-ChangeOutcome $Settings $Change 'unchanged' @()
             Save-Description $Settings (Format-Description "Nessun documento da cambiare. $($Result.Summary)".Trim() $Origin $Change)
-            Close-RejectionWorkItems $Settings 'il cambiamento non chiede di cambiare i documenti'
             return New-Outcome 'unchanged' 'Il cambiamento non chiede di cambiare la documentazione'
         }
         'accepted' {
             $written = Get-WrittenPaths $Documents
             Save-ChangeOutcome $Settings $Change 'updated' $written
             Save-Description $Settings (Format-Description $Result.Summary $Origin $Change)
-            Close-RejectionWorkItems $Settings $Result.Summary
             return New-Outcome 'updated' "Documentazione aggiornata: $($Result.Summary)" $written
         }
-        default {
-            $id = New-RejectionWorkItem $Settings $Origin $Change $Result.Rejections
-            Save-ChangeOutcome $Settings $Change 'rejected' @()
-            Save-Description $Settings (Format-Description "Aggiornamento respinto dalle verifiche a ogni stesura: work item $id." $Origin $Change)
-            return New-Outcome 'rejected' "Aggiornamento respinto a ogni stesura, la documentazione non cambia: work item $id ($($Result.Rejections -join '; '))"
-        }
+        default { return New-Outcome 'rejected' "Aggiornamento respinto a ogni stesura, la documentazione non cambia e la run successiva ritenta lo stesso cambiamento: $($Result.Rejections -join '; ')" }
     }
 }
 
 # Lo stesso cambiamento gia' documentato nel ramo delle stesure o nel ramo di destinazione non si paga di nuovo: il
-# testo torna com'era, e un rifiuto resta il rifiuto che ha gia' il suo work item.
+# testo torna com'era.
 function Resume-Update($Settings, $Recorded, $Origin, $Change) {
     Restore-DocumentedText $Recorded
     Save-DocumentedChange $Settings $Change $Recorded.Status $Recorded.Documents
     Save-Description $Settings (Format-Description "Testo ripreso $($Recorded.Source): lo stesso cambiamento era gia' documentato (impronta $($Change.Fingerprint))." $Origin $Change)
-    if ($Recorded.Status -ne 'rejected') { Close-RejectionWorkItems $Settings 'testo ripreso per lo stesso cambiamento' }
     return New-Outcome 'resumed' "Testo ripreso $($Recorded.Source) per lo stesso cambiamento, senza modello" $Recorded.Documents
 }
 

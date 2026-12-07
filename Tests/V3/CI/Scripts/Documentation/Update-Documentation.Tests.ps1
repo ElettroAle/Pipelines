@@ -10,8 +10,8 @@
     Ogni prova costruisce un repository git temporaneo con il documento valido delle prove della documentazione nel
     ramo di base, con un bare repo come origin, e scrive nel checkout, senza salvarlo, il cambiamento che i passi
     precedenti della run avrebbero scritto. Il modello linguistico e' un endpoint locale che risponde con le stesure
-    registrate e conserva le richieste; la board e' quella locale con stato delle prove dei work item per causa
-    (../AzureBoards/Fixtures/BoardStub.ps1). Le funzioni girano nel processo delle prove; Update-Documentation.ps1
+    registrate e conserva le richieste; la board e' l'endpoint locale di Azure DevOps (../Adr/Fixtures/AzureDevOpsStub.ps1),
+    che conserva le richieste: il passo non ne manda nessuna. Le funzioni girano nel processo delle prove; Update-Documentation.ps1
     gira come in pipeline, in un processo a parte. Le verifiche che giudicano le stesure sono quelle della
     documentazione e del corpus degli ADR.
 #>
@@ -19,12 +19,12 @@
 BeforeAll {
     . "$PSScriptRoot/../Common/Fixtures/Documentation/DocumentationFixture.ps1"
     . "$PSScriptRoot/../LanguageModel/Fixtures/ModelEndpointStub.ps1"
-    . "$PSScriptRoot/../AzureBoards/Fixtures/BoardStub.ps1"
+    . "$PSScriptRoot/../Adr/Fixtures/AzureDevOpsStub.ps1"
     . "$PSScriptRoot/../../../../../V3/CI/Scripts/Documentation/DocumentationUpdate.ps1"
     $ScriptPath = Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Scripts/Documentation/Update-Documentation.ps1"
 
     $script:Model = Start-ModelEndpoint
-    $script:Board = Start-BoardStub
+    $script:Board = Start-AzureDevOpsStub
     $script:Verifications = @('Documentation/Test-Documentation.ps1', 'Adr/Test-AdrCorpus.ps1')
     $script:Section = 'docs/architecture/04_solution_strategy.md'
     $script:DecisionPath = 'docs/decisions/0002-coda-dei-lavori.md'
@@ -144,8 +144,35 @@ BeforeAll {
         return ($Request.Body.messages | Where-Object role -EQ 'user').content
     }
 
-    function Get-CreatedWorkItems {
-        return @(Get-BoardRequests $Board | Where-Object { $_.Method -eq 'POST' -and $_.Path -match '/wit/workitems/' })
+    function Reset-Board {
+        Set-AzureDevOpsRoutes $Board @{}
+    }
+
+    function Get-BoardRequests {
+        return @(Get-AzureDevOpsRequests $Board)
+    }
+
+    function Invoke-Script($Repository, [hashtable]$Environment) {
+        $variables = @{
+            DOCS_UPDATE_ENDPOINT = $Model.Endpoint; DOCS_UPDATE_MODEL = 'scrittore'; DOCS_UPDATE_TOKEN = 'token-di-prova'; DOCS_UPDATE_PROVIDER = ''
+            DOCS_UPDATE_VERIFICATIONS = $Verifications -join ';'; DOCS_UPDATE_DESCRIPTION_FILE = ''; DOCS_UPDATE_ORIGIN_DIRECTORY = ''; DOCS_UPDATE_MAX_DRAFTS = ''
+            SYSTEM_COLLECTIONURI = "$($Board.Endpoint)/organizzazione/"; SYSTEM_TEAMPROJECT = 'Progetto'; SYSTEM_ACCESSTOKEN = ''; TARGET_BRANCH = 'main'; BASE_BRANCH = 'main'
+        }
+        foreach ($name in $Environment.Keys) { $variables[$name] = $Environment[$name] }
+        $previous = @{}
+        foreach ($name in $variables.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+            [Environment]::SetEnvironmentVariable($name, $variables[$name])
+        }
+        Push-Location $Repository.Root
+        try {
+            $output = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $ScriptPath 2>&1
+            return @{ ExitCode = $LASTEXITCODE; Output = ($output -join "`n") }
+        }
+        finally {
+            Pop-Location
+            foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
+        }
     }
 
     $script:NewStrategy = Get-SectionText "La piattaforma divide il lavoro fra applicazioni piccole. Ogni applicazione fa una cosa sola.`n`nI lavori lunghi passano da una coda, come dice la decisione [0002-coda-dei-lavori](../decisions/0002-coda-dei-lavori.md)."
@@ -156,7 +183,7 @@ BeforeAll {
 
 AfterAll {
     Stop-ModelEndpoint $Model
-    Stop-BoardStub $Board
+    Stop-AzureDevOpsStub $Board
 }
 
 Describe 'Impostazioni dalle variabili della pipeline' {
@@ -168,7 +195,7 @@ Describe 'Impostazioni dalle variabili della pipeline' {
         $settings.ChangeFile | Should -Be '.documentation-change'
         $settings.Verifications | Should -Be $DefaultVerifications
         $settings.MaxDrafts | Should -Be 3
-        $settings.WorkItemType | Should -Be 'Bug'
+        $settings.Contains('WorkItemType') | Should -BeFalse
         $settings.ReasoningEffort | Should -Be 'high'
         $settings.BaseBranch | Should -Be 'main'
         $settings.TargetBranch | Should -Be 'main'
@@ -318,7 +345,7 @@ Describe 'Cambiamento rispetto al ramo di base (ADR-2232)' {
 Describe 'Stesura accettata' {
     BeforeAll {
         $repository = New-UpdateRepository -Change $QueueChange
-        Reset-BoardStub $Board
+        Reset-Board
         Reset-ModelEndpoint $Model @(New-Draft @((New-SectionDraft -Text $NewStrategy), @{ path = $DecisionPath; text = New-DecisionText -Structure "La classe ``Coda`` riceve i lavori. La classe ``Turno`` li ordina. La classe ``Conteggio`` li conta."; note = 'diagramma del codice con la classe Conteggio' }))
         $result = Invoke-Update $repository @{ StyleGuide = 'docs/architecture/01_introduction_and_goals.md' }
         $requests = Get-ModelEndpointRequests $Model
@@ -369,9 +396,9 @@ Describe 'Stesura accettata' {
         ($requests[0].Body.messages | Where-Object role -EQ 'system').content | Should -Match 'GUIDA DI STILE:\n# Introduzione e obiettivi'
     }
 
-    It 'Una sola stesura, nessun work item aperto' {
+    It 'Una sola stesura, nessuna richiesta alla board' {
         $requests.Count | Should -Be 1
-        Get-CreatedWorkItems | Should -BeNullOrEmpty
+        Get-BoardRequests | Should -BeNullOrEmpty
     }
 }
 
@@ -394,7 +421,7 @@ Describe 'Stesure scartate' {
         $repository = New-UpdateRepository -Change $QueueChange
         $draft = New-Draft @(@{ path = 'docs/altro.md'; text = 'x'; note = '' }, @{ path = $DecisionPath; text = New-DecisionText -Structure 'Altro.'; note = ' ' })
         Reset-ModelEndpoint $Model @($draft)
-        Reset-BoardStub $Board
+        Reset-Board
         try {
             $result = Invoke-Update $repository @{ MaxDrafts = 1 }
             $result.Outcome.Status | Should -Be 'rejected'
@@ -407,7 +434,7 @@ Describe 'Stesure scartate' {
     It "Una decisione accettata con l'esito cambiato si scarta per la verifica del corpus" {
         $repository = New-UpdateRepository -Change $QueueChange
         Reset-ModelEndpoint $Model @(New-Draft @(@{ path = $DecisionPath; text = New-DecisionText -Outcome 'Si chiama direttamente.'; note = 'esito' }))
-        Reset-BoardStub $Board
+        Reset-Board
         try {
             $result = Invoke-Update $repository @{ MaxDrafts = 1 }
             $result.Outcome.Status | Should -Be 'rejected'
@@ -421,9 +448,8 @@ Describe 'Stesure scartate' {
         BeforeAll {
             $repository = New-UpdateRepository -Change $QueueChange
             Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $BrokenStrategy))
-            Reset-BoardStub $Board
+            Reset-Board
             $result = Invoke-Update $repository
-            $created = Get-CreatedWorkItems
         }
 
         AfterAll { Remove-UpdateRepository $repository }
@@ -437,79 +463,20 @@ Describe 'Stesure scartate' {
             Get-RepositoryFile $repository $DecisionPath | Should -Be ($QueueChange[$DecisionPath] -replace "`r`n", "`n")
         }
 
-        It 'Si apre un Bug che nomina il cambiamento e il motivo del rifiuto' {
-            $created.Count | Should -Be 1
-            $created[0].Path | Should -Be '/organizzazione/Progetto di prova/_apis/wit/workitems/$Bug'
-            $fields = @($created[0].Body | ConvertFrom-Json)
-            ($fields | Where-Object path -EQ '/fields/System.Title').value | Should -Match '^Documentazione non aggiornata in main: Merged PR 77: coda dei lavori'
-            ($fields | Where-Object path -EQ '/fields/Microsoft.VSTS.TCM.ReproSteps').value | Should -Match 'Merged PR 77[\s\S]*Motivi del rifiuto[\s\S]*0099-assente'
-        }
-
-        It 'Il rifiuto si registra nel checkout e la descrizione nomina il work item' {
+        It 'L''esito respinto nomina i motivi, senza descrizione per la PR' {
             $result.Outcome.Status | Should -Be 'rejected'
             $result.Outcome.Paths | Should -BeNullOrEmpty
-            (Get-DocumentedChange $repository).status | Should -Be 'rejected'
-            $result.Description | Should -Match 'work item 5001'
+            $result.Outcome.Message | Should -Match '0099-assente'
+            $result.Description | Should -BeNullOrEmpty
         }
     }
+
 
     It "Un rilievo che c'era gia' prima della stesura non la scarta" {
         $repository = New-UpdateRepository -Change ([ordered]@{ $DecisionPath = New-DecisionText -Structure 'Rimando alla [decisione](0099-assente.md).' })
         Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
         try { (Invoke-Update $repository).Outcome.Status | Should -Be 'updated' }
         finally { Remove-UpdateRepository $repository }
-    }
-}
-
-Describe 'Un work item per i rifiuti del documento, su ogni ramo (ADR-2237)' {
-    BeforeAll {
-        Reset-BoardStub $Board
-        $outcomes = foreach ($target in 'main', 'staging') {
-            $repository = New-UpdateRepository -Change $QueueChange
-            Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $BrokenStrategy))
-            try { (Invoke-Update $repository @{ MaxDrafts = 1; TargetBranch = $target }).Outcome }
-            finally { Remove-UpdateRepository $repository }
-        }
-        $afterRejections = @(Get-BoardWorkItems $Board)
-        $repository = New-UpdateRepository -Change $QueueChange
-        Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
-        try { $accepted = (Invoke-Update $repository).Outcome }
-        finally { Remove-UpdateRepository $repository }
-        $afterSuccess = @(Get-BoardWorkItems $Board)
-    }
-
-    It 'Due rifiuti, anche di rami diversi, hanno un solo work item, aggiornato dalla seconda run' {
-        @($outcomes | ForEach-Object Status) | Should -Be @('rejected', 'rejected')
-        $afterRejections.Count | Should -Be 1
-        @($afterRejections[0].tags) | Should -Contain 'documentation-rejected'
-        @($afterRejections[0].comments).Count | Should -Be 1
-        $afterRejections[0].comments[0] | Should -Match '0099-assente'
-    }
-
-    It 'Il primo aggiornamento riuscito lo chiude' {
-        $accepted.Status | Should -Be 'updated'
-        $afterSuccess[0].state | Should -Be 'Closed'
-        @($afterSuccess[0].comments)[-1] | Should -Match 'aggiornata'
-    }
-
-    It 'Un rifiuto con il work item aperto dal flusso precedente, senza tag, aggiorna quello' {
-        Reset-BoardStub $Board @(@{ id = 2230; type = 'Bug'; state = 'New'; title = 'Documentazione non aggiornata in staging: Merged PR 70'; tags = @(); comments = @() })
-        $repository = New-UpdateRepository -Change $QueueChange
-        Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $BrokenStrategy))
-        try { (Invoke-Update $repository @{ MaxDrafts = 1; TargetBranch = 'staging' }).Outcome.Message | Should -Match 'work item 2230' }
-        finally { Remove-UpdateRepository $repository }
-        @(Get-BoardWorkItems $Board).Count | Should -Be 1
-    }
-
-    It 'Una board che non risponde non ferma un aggiornamento riuscito' {
-        Reset-BoardStub $Board -Failing
-        $repository = New-UpdateRepository -Change $QueueChange
-        Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
-        try { (Invoke-Update $repository).Outcome.Status | Should -Be 'updated' }
-        finally {
-            Remove-UpdateRepository $repository
-            Reset-BoardStub $Board
-        }
     }
 }
 
@@ -528,7 +495,7 @@ Describe 'Ripresa dal ramo di destinazione (ADR-2232)' {
             Get-RepositoryFile $repository $Section | Should -Be $OriginalSection
 
             Reset-ModelEndpoint $Model @()
-            Reset-BoardStub $Board
+            Reset-Board
             $result = Invoke-Update $repository @{ TargetBranch = 'staging' }
             $result.Outcome.Status | Should -Be 'resumed'
             $result.Outcome.Paths | Should -Be @($Section)
@@ -551,20 +518,20 @@ Describe 'Ripresa dal ramo di destinazione (ADR-2232)' {
         finally { Remove-UpdateRepository $repository }
     }
 
-    It 'Un rifiuto ripreso non apre un altro work item' {
+    It 'Un rifiuto del ramo di destinazione per lo stesso cambiamento non si riprende: il modello scrive una stesura nuova' {
         $probe = New-UpdateRepository -Change $QueueChange
         try { $fingerprint = (Invoke-InRepository $probe { Get-Change (New-TestSettings) }).Fingerprint }
         finally { Remove-UpdateRepository $probe }
         $record = @{ change = $fingerprint; status = 'rejected'; documents = @() } | ConvertTo-Json
         $repository = New-UpdateRepository -Change $QueueChange -Target ([ordered]@{ '.documentation-change' = $record })
-        Reset-ModelEndpoint $Model @()
-        Reset-BoardStub $Board
+        Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+        Reset-Board
         try {
             $result = Invoke-Update $repository @{ TargetBranch = 'staging' }
-            $result.Outcome.Status | Should -Be 'resumed'
-            (Get-DocumentedChange $repository).status | Should -Be 'rejected'
-            Get-ModelEndpointRequests $Model | Should -BeNullOrEmpty
-            Get-BoardRequests $Board | Should -BeNullOrEmpty
+            $result.Outcome.Status | Should -Be 'updated'
+            (Get-DocumentedChange $repository).status | Should -Be 'updated'
+            (Get-ModelEndpointRequests $Model).Count | Should -Be 1
+            Get-BoardRequests | Should -BeNullOrEmpty
         }
         finally { Remove-UpdateRepository $repository }
     }
@@ -589,7 +556,7 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
             $fingerprint = (Get-DocumentedChange $repository).change
             Reset-Checkout $repository
             Reset-ModelEndpoint $Model @()
-            Reset-BoardStub $Board
+            Reset-Board
             $second = Invoke-Update $repository @{ TargetBranch = 'main' }
         }
 
@@ -615,23 +582,6 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
             (Get-DocumentedChange $repository).status | Should -Be 'updated'
             $second.Description | Should -Match 'Testo ripreso dal ramo documentation-changes'
         }
-    }
-
-    It 'Un rifiuto salvato non chiama il modello e non apre un altro work item' {
-        $repository = New-UpdateRepository -Change $QueueChange
-        Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $BrokenStrategy))
-        try {
-            (Invoke-Update $repository @{ MaxDrafts = 1 }).Outcome.Status | Should -Be 'rejected'
-            Reset-Checkout $repository
-            Reset-ModelEndpoint $Model @()
-            Reset-BoardStub $Board
-            $again = Invoke-Update $repository
-            $again.Outcome.Status | Should -Be 'resumed'
-            (Get-DocumentedChange $repository).status | Should -Be 'rejected'
-            Get-ModelEndpointRequests $Model | Should -BeNullOrEmpty
-            Get-BoardRequests $Board | Should -BeNullOrEmpty
-        }
-        finally { Remove-UpdateRepository $repository }
     }
 
     It 'Un ramo delle stesure che non accetta il push non ferma un aggiornamento riuscito, e l esito lo dice' {
@@ -689,7 +639,7 @@ Describe 'Funzionalità: Un documento, una run, una PR' {
             $stale = Get-SectionText 'Testo vecchio della bozza, mai arrivato in main.'
             $repository = New-UpdateRepository -Change $QueueChange -Target ([ordered]@{ $Section = $stale })
             Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
-            Reset-BoardStub $Board
+            Reset-Board
             $result = Invoke-Update $repository @{ BaseBranch = 'main'; TargetBranch = 'staging' }
             $message = Get-UserMessage (Get-ModelEndpointRequests $Model)[0]
         }
@@ -707,7 +657,7 @@ Describe 'Funzionalità: Un documento, una run, una PR' {
 
         It 'E nessuna PR di riallineamento si apre' {
             @(Invoke-Git -C $repository.Bare for-each-ref --format='%(refname)') | Should -Be @('refs/heads/documentation-changes', 'refs/heads/main', 'refs/heads/staging')
-            @(Get-BoardRequests $Board | Where-Object Path -NotMatch '/_apis/wit/wiql$') | Should -BeNullOrEmpty
+            Get-BoardRequests | Should -BeNullOrEmpty
         }
     }
 }
@@ -758,14 +708,14 @@ Describe 'Modello senza documenti da cambiare o non disponibile' {
 
     It 'Un modello non raggiungibile non cambia nulla e non apre work item' {
         $repository = New-UpdateRepository -Change $QueueChange
-        Reset-BoardStub $Board
+        Reset-Board
         try {
             $result = Invoke-Update $repository @{ Endpoint = $ClosedEndpoint }
             $result.Outcome.Status | Should -Be 'unavailable'
             $result.Outcome.Paths | Should -BeNullOrEmpty
             Test-Path (Join-Path $repository.Root '.documentation-change') | Should -BeFalse
             Get-RepositoryFile $repository $Section | Should -Be $OriginalSection
-            Get-BoardRequests $Board | Should -BeNullOrEmpty
+            Get-BoardRequests | Should -BeNullOrEmpty
         }
         finally { Remove-UpdateRepository $repository }
     }
@@ -791,31 +741,6 @@ Describe "Origine dal repository che ha avviato la run" {
 }
 
 Describe 'Update-Documentation.ps1 come in pipeline' {
-    BeforeAll {
-        function Invoke-Script($Repository, [hashtable]$Environment) {
-            $variables = @{
-                DOCS_UPDATE_ENDPOINT = $Model.Endpoint; DOCS_UPDATE_MODEL = 'scrittore'; DOCS_UPDATE_TOKEN = 'token-di-prova'; DOCS_UPDATE_PROVIDER = ''
-                DOCS_UPDATE_VERIFICATIONS = $Verifications -join ';'; DOCS_UPDATE_DESCRIPTION_FILE = ''; DOCS_UPDATE_ORIGIN_DIRECTORY = ''; DOCS_UPDATE_MAX_DRAFTS = ''
-                SYSTEM_COLLECTIONURI = "$($Board.Endpoint)/organizzazione/"; SYSTEM_TEAMPROJECT = 'Progetto'; SYSTEM_ACCESSTOKEN = ''; TARGET_BRANCH = 'main'; BASE_BRANCH = 'main'
-            }
-            foreach ($name in $Environment.Keys) { $variables[$name] = $Environment[$name] }
-            $previous = @{}
-            foreach ($name in $variables.Keys) {
-                $previous[$name] = [Environment]::GetEnvironmentVariable($name)
-                [Environment]::SetEnvironmentVariable($name, $variables[$name])
-            }
-            Push-Location $Repository.Root
-            try {
-                $output = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $ScriptPath 2>&1
-                return @{ ExitCode = $LASTEXITCODE; Output = ($output -join "`n") }
-            }
-            finally {
-                Pop-Location
-                foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
-            }
-        }
-    }
-
     It 'Un aggiornamento accettato chiude il passo con successo senza chiedere una PR' {
         $repository = New-UpdateRepository -Change $QueueChange
         Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
@@ -828,15 +753,15 @@ Describe 'Update-Documentation.ps1 come in pipeline' {
         finally { Remove-UpdateRepository $repository }
     }
 
-    It 'Un aggiornamento respinto chiude il passo con un avviso' {
+    It 'Un aggiornamento respinto ferma il passo con un errore, cosi'' la run non apre la PR' {
         $repository = New-UpdateRepository -Change $QueueChange
         Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $BrokenStrategy))
-        Reset-BoardStub $Board
+        Reset-Board
         try {
             $run = Invoke-Script $repository @{ DOCS_UPDATE_MAX_DRAFTS = '1' }
-            $run.ExitCode | Should -Be 0
-            $run.Output | Should -Match '##vso\[task\.logissue type=warning\]Aggiornamento respinto'
-            $run.Output | Should -Match 'result=SucceededWithIssues'
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -Match '##vso\[task\.logissue type=error\]Aggiornamento respinto'
+            $run.Output | Should -Not -Match 'SucceededWithIssues'
         }
         finally { Remove-UpdateRepository $repository }
     }
@@ -881,5 +806,80 @@ Describe 'documentation-update.yaml scrive nel checkout (ADR-2232)' {
         $code | Should -Match "(?m)^  - name: changesBranch\n    type: string\n    default: 'documentation-changes'$"
         ([regex]::Matches($code, '(?m)^        DOCS_UPDATE_CHANGES_BRANCH: \$\{\{ parameters\.changesBranch \}\}$')).Count | Should -Be 2
         (Get-UpdateSettings).ChangesBranch | Should -Be 'documentation-changes'
+    }
+
+    It 'Il passo non ha il tipo di un work item da aprire' {
+        $template | Should -Not -Match 'workItemType|WORK_ITEM_TYPE'
+    }
+}
+
+# Gli scenari del Bug 2415 «La documentazione non apre work item» che riguardano l'aggiornamento del testo, con il
+# testo dei criteri di accettazione: un It per ogni Allora e ogni E. La board locale conserva le richieste: il passo
+# non ne manda nessuna.
+Describe 'Funzionalità: La documentazione non apre work item e un passo che non riesce fa fallire la run' {
+
+    Context 'Scenario: Stesure del testo tutte scartate fanno fallire la run' {
+        BeforeAll {
+            $repository = New-UpdateRepository -Change $QueueChange
+            $lastBroken = Get-SectionText 'La piattaforma usa una coda, come dice la [decisione](../decisions/0098-ultima.md).'
+            Reset-ModelEndpoint $Model @((New-Draft @(New-SectionDraft -Text $BrokenStrategy)), (New-Draft @(New-SectionDraft -Text $lastBroken)))
+            Reset-Board
+            $run = Invoke-Script $repository @{ DOCS_UPDATE_MAX_DRAFTS = '2' }
+            $boardRequests = Get-BoardRequests
+            $savedLocally = Test-Path (Join-Path $repository.Root '.documentation-change')
+            $branches = @(Invoke-Git -C $repository.Bare for-each-ref --format='%(refname)')
+            Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+            $retry = Invoke-Update $repository
+        }
+
+        AfterAll { Remove-UpdateRepository $repository }
+
+        It "Allora il passo fallisce con i motivi dell'ultima stesura" {
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -Match '##vso\[task\.logissue type=error\]Aggiornamento respinto a ogni stesura[^\n]*0098-ultima'
+            $run.Output | Should -Not -Match 'type=error\][^\n]*0099-assente'
+        }
+
+        It 'E nessun work item viene creato' {
+            $boardRequests | Should -BeNullOrEmpty
+        }
+
+        It "E l'esito non viene salvato, così la run successiva ritenta lo stesso cambiamento" {
+            $savedLocally | Should -BeFalse
+            $branches | Should -Be @('refs/heads/main')
+            $retry.Outcome.Status | Should -Be 'updated'
+            @(Get-ModelEndpointRequests $Model).Count | Should -Be 1
+            Get-RepositoryFile $repository $Section | Should -Be ($NewStrategy -replace "`r`n", "`n")
+        }
+    }
+
+    Context 'Scenario: Un rifiuto salvato da una run precedente non si riprende' {
+        BeforeAll {
+            $repository = New-UpdateRepository -Change $QueueChange
+            $fingerprint = (Invoke-InRepository $repository { Get-Change (New-TestSettings) }).Fingerprint
+            $store = "$($repository.Root)-store"
+            Write-Files ([ordered]@{ 'main/record.json' = (@{ change = $fingerprint; status = 'rejected'; documents = @() } | ConvertTo-Json) }) $store
+            Invoke-Git -C $store init -q -b changes | Out-Null
+            Save-Commit $store 'rifiuto di una run precedente'
+            Invoke-Git -C $store push -q $repository.Bare 'changes:refs/heads/documentation-changes' | Out-Null
+            Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+            Reset-Board
+            $result = Invoke-Update $repository
+            $stored = (Invoke-Git -C $repository.Bare show 'documentation-changes:main/record.json') -join "`n" | ConvertFrom-Json
+        }
+
+        AfterAll {
+            Remove-UpdateRepository $repository
+            Remove-Item -Recurse -Force $store -ErrorAction SilentlyContinue
+        }
+
+        It 'Allora il passo scrive una nuova stesura invece di riprendere il rifiuto' {
+            $result.Outcome.Status | Should -Be 'updated'
+            @(Get-ModelEndpointRequests $Model).Count | Should -Be 1
+            Get-RepositoryFile $repository $Section | Should -Be ($NewStrategy -replace "`r`n", "`n")
+            $stored.change | Should -Be $fingerprint
+            $stored.status | Should -Be 'updated'
+            Get-BoardRequests | Should -BeNullOrEmpty
+        }
     }
 }

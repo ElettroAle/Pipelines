@@ -12,11 +12,11 @@
 # subito sul ramo changesBranch, unico per tutti i rami, nella voce del ramo targetBranch, che sostituisce quella
 # del cambiamento precedente: se una voce di quel ramo, di qualunque ramo di destinazione, o changeFile del ramo
 # targetBranch portano la stessa impronta, il passo riprende esito e documenti senza chiamare il modello, anche se la
-# run che li ha pagati e' fallita prima della PR. Esiti:
+# run che li ha pagati e' fallita prima della PR; un esito rejected salvato da una run precedente non si riprende.
+# Esiti:
 #   - stesura accettata: i documenti riscritti e changeFile restano nel checkout;
-#   - stesure tutte scartate: i documenti non cambiano e il documento ha un solo work item di tipo workItemType, con
-#     il tag documentation-rejected, il cambiamento e i motivi, aggiornato a ogni run di ogni ramo e chiuso quando un
-#     aggiornamento riesce;
+#   - stesure tutte scartate: il passo fallisce con i motivi dell'ultima stesura, i documenti non cambiano e l'esito
+#     non si salva ne' nel checkout ne' su changesBranch, cosi' la run successiva ritenta lo stesso cambiamento;
 #   - modello non disponibile: il passo fallisce senza cambiare nulla, la run successiva riprende lo stesso
 #     cambiamento;
 #   - nessun cambiamento: nessuna chiamata al modello.
@@ -24,7 +24,7 @@
 # commit di originDirectory. Con provider foundry l'accesso al modello passa dalla service connection con un token
 # Entra ID (AzureCLI@2); con provider anthropic il passo e' un PowerShell@2 senza service connection e la chiave e'
 # una variabile segreta del consumer, mappata in ANTHROPIC_API_KEY. Il checkout deve partire da baseBranch.
-# L'identita' della build deve leggere il repository del documento, creare e modificare work item e creare e
+# Il passo non scrive sulla board. L'identita' della build deve leggere il repository del documento e creare e
 # scrivere il ramo changesBranch: il consumer lo nomina sotto un prefisso di rami che l'identita' puo' creare. Un
 # push respinto lascia la stesura solo nel checkout, con un avviso e la nota nell'esito del passo. La lingua delle
 # voci delle versioni segue DOCUMENT_LANGUAGE (document-language.yaml). Le verifiche dei diagrammi richiedono Java
@@ -61,7 +61,6 @@
 #   abbreviations      → abbreviazioni che non chiudono una frase (default: nessuna)
 #   originDirectory    → checkout del repository che ha causato il cambiamento (default: il repository
 #                        della documentazione)
-#   workItemType       → tipo del work item di un aggiornamento respinto (default: Bug)
 #   baseBranch         → ramo del documento ufficiale, da cui parte il checkout (default: main)
 #   targetBranch       → ramo del documento della PR della run: baseBranch o un ramo di bozza (default: main)
 #   nodeVersion        → versione di Node.js per il parser Mermaid (default: 22.x)
@@ -156,10 +155,6 @@ parameters:
     type: string
     default: ''
 
-  - name: workItemType
-    type: string
-    default: 'Bug'
-
   - name: baseBranch
     type: string
     default: 'main'
@@ -209,7 +204,6 @@ steps:
         DOCS_UPDATE_MAX_DRAFTS: ${{ parameters.maxDrafts }}
         DOCS_UPDATE_ORIGIN_DIRECTORY: ${{ parameters.originDirectory }}
         DOCS_UPDATE_DESCRIPTION_FILE: '$(Agent.TempDirectory)/documentation-update.md'
-        DOCS_UPDATE_WORK_ITEM_TYPE: ${{ parameters.workItemType }}
         DOCS_UPDATE_PROVIDER: ${{ parameters.provider }}
         DOCS_UPDATE_ENDPOINT: ${{ parameters.endpoint }}
         DOCS_UPDATE_MODEL: ${{ parameters.model }}
@@ -242,7 +236,6 @@ steps:
         DOCS_UPDATE_MAX_DRAFTS: ${{ parameters.maxDrafts }}
         DOCS_UPDATE_ORIGIN_DIRECTORY: ${{ parameters.originDirectory }}
         DOCS_UPDATE_DESCRIPTION_FILE: '$(Agent.TempDirectory)/documentation-update.md'
-        DOCS_UPDATE_WORK_ITEM_TYPE: ${{ parameters.workItemType }}
         DOCS_UPDATE_PROVIDER: ${{ parameters.provider }}
         DOCS_UPDATE_ENDPOINT: ${{ parameters.endpoint }}
         DOCS_UPDATE_MODEL: ${{ parameters.model }}
