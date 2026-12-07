@@ -19,6 +19,13 @@
 #     aperto prima del tag si ritrova dal titolo «Decisione del Task <Task> non registrata»;
 #   - nessun Task: il checkout non cambia;
 #   - passo fallito: nulla cambia, la run successiva riprende dallo stesso punto di partenza.
+# I Task con un work item di rifiuto aperto, il cui titolo comincia con «Decisione del Task <Task> non registrata», sono
+# la coda: ogni run li riprende dopo le integrazioni della finestra, con l'integrazione ricostruita dalle PR collegate
+# al Task (per una sorgente "Repo:ramo" la prima promozione dopo la PR che la nomina), se e' gia' arrivata nel ramo di
+# integrazione della run. Registrato, il Task chiude tutti i suoi work item; rifiutato con lo stesso titolo, il work
+# item non cambia e la run resta senza modifiche; rifiutato per motivi diversi, il work item riceve il titolo nuovo e
+# un commento. Chiudere o rimuovere il work item toglie il Task dalla coda. Delle PR del Task si leggono solo quelle dei
+# repository sorgente; un Task in coda che la board non trova resta in coda, con un avviso.
 # Senza punto di partenza il passo lo registra senza registrare decisioni. Il checkout deve partire da baseBranch.
 # L'identita' della build deve leggere il repository del documento, i repository sorgente e i work item, e creare e
 # modificare work item. Dopo la promozione della bozza (documentation-promote.yaml) il passo non gira.

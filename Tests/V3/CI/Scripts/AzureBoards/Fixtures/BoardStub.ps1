@@ -3,8 +3,9 @@
 # Board locale con stato per i test dei work item per causa. I work item vivono in workitems.json: la creazione
 # (POST .../wit/workitems/$<tipo>) ne aggiunge uno con id da 5001, la modifica (PATCH .../wit/workitems/<id>) cambia
 # stato e accoda i commenti di System.History, la query WIQL (POST .../wit/wiql) restituisce quelli del tipo, con il
-# tag della query o con il titolo che contiene il testo della query, e con uno stato diverso da quelli esclusi. La
-# timeline di una build (GET .../build/builds/<id>/timeline) e' timeline.json. failing forza un errore 500 a ogni richiesta. Ogni richiesta
+# tag della query o con il titolo che contiene il testo della query, e con uno stato diverso da quelli esclusi; la
+# lettura di piu' work item (GET .../wit/workitems?ids=) ne restituisce id e titolo, e la modifica ne cambia anche il
+# titolo. La timeline di una build (GET .../build/builds/<id>/timeline) e' timeline.json. failing forza un errore 500 a ogni richiesta. Ogni richiesta
 # resta in request-<n>.json con metodo, percorso e corpo.
 
 function Start-BoardStub {
@@ -69,10 +70,15 @@ function Start-BoardStub {
                 $item = $items | Where-Object id -EQ $id
                 foreach ($operation in @($body | ConvertFrom-Json)) {
                     if ($operation.path -eq '/fields/System.State') { $item.state = $operation.value }
+                    if ($operation.path -eq '/fields/System.Title') { $item.title = $operation.value }
                     if ($operation.path -eq '/fields/System.History') { $item.comments = @($item.comments) + $operation.value }
                 }
                 Save-State 'workitems.json' @($items)
                 $payload = @{ id = $id }
+            }
+            elseif ($method -eq 'GET' -and $path -match '/_apis/wit/workitems$') {
+                $ids = @([regex]::Match($context.Request.Url.Query, '[?&]ids=([^&]*)').Groups[1].Value -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+                $payload = @{ value = @($items | Where-Object { $ids -contains $_.id } | ForEach-Object { @{ id = $_.id; fields = @{ 'System.Title' = "$($_.title)" } } }) }
             }
             elseif ($method -eq 'GET' -and $path -match '/_apis/build/builds/\d+/timeline$') { $payload = Read-State 'timeline.json' @{ records = @() } }
             else { $status = 404; $payload = @{ message = "no route for $method $path" } }
