@@ -571,11 +571,11 @@ Describe 'Passi del documento senza PR propria (ADR-2232)' {
         }
     }
 
-    It 'I passi della run hanno baseBranch, il gate e il guasto si usano senza parametri' {
+    It 'I passi della run hanno baseBranch, il gate si usa senza parametri' {
         foreach ($template in 'adr-register.yaml', 'documentation-update.yaml', 'documentation-promote.yaml', 'documentation-style.yaml') {
             [IO.File]::ReadAllText((Join-Path $Templates $template)) | Should -Match '(?m)^\s+- name: baseBranch\s*$' -Because $template
         }
-        foreach ($template in 'document-sources-verify.yaml', 'azureBoards-failure-report.yaml') {
+        foreach ($template in 'document-sources-verify.yaml') {
             $parameters = [IO.File]::ReadAllText((Join-Path $Templates $template)) -split '(?m)^steps:' | Select-Object -First 1
             $names = [regex]::Matches($parameters, '(?m)^  - name: ').Count
             $defaults = [regex]::Matches($parameters, '(?m)^    default:').Count
@@ -586,5 +586,33 @@ Describe 'Passi del documento senza PR propria (ADR-2232)' {
     It 'La bozza non ha piu'' un passo di riallineamento' {
         Test-Path (Join-Path $Templates 'documentation-draft-sync.yaml') | Should -BeFalse
         Test-Path "$Scripts/Documentation/Sync-DocumentationDraft.ps1" | Should -BeFalse
+    }
+}
+
+# Lo scenario del Bug 2415 «La documentazione non apre work item» che riguarda tutti i passi, con il testo dei criteri
+# di accettazione. Una chiamata che crea, aggiorna o chiude un work item passa dal contenuto json-patch, dalla
+# creazione per tipo (wit/workitems/$<tipo>), dal campo dello stato o dalla Azure CLI.
+Describe 'Funzionalità: La documentazione non apre work item e un passo che non riesce fa fallire la run' {
+
+    Context 'Scenario: Una run fallita non apre work item' {
+        BeforeAll {
+            $root = Resolve-Path "$Scripts/../../.."
+            $steps = @(git -C $root ls-files -- 'V3/CI/Scripts' 'V3/CI/Common' | Where-Object { $_ -match '\.(ps1|psm1|mjs|cs|ya?ml)$' } | ForEach-Object { Get-Item -LiteralPath (Join-Path $root $_) })
+            $writePattern = "(?i)json-patch|wit/workitems/``\$|'[^']*wit/workitems/\$|/fields/System\.State|az boards work-item (create|update|delete)"
+            $calls = @(foreach ($file in $steps) {
+                    $lines = [IO.File]::ReadAllLines($file.FullName)
+                    for ($index = 0; $index -lt $lines.Count; $index++) {
+                        $line = $lines[$index]
+                        $write = $line -match $writePattern -or ($line -match '(?i)wit/workitems' -and $line -match "(?i)'(POST|PATCH|DELETE)'")
+                        if ($write) { "$([IO.Path]::GetRelativePath($root, $file.FullName)):$($index + 1): $($line.Trim())" }
+                    }
+                })
+        }
+
+        It "Allora non ce n'è nessuna" {
+            $steps.Count | Should -BeGreaterThan 0
+            $calls | Should -BeNullOrEmpty
+            Test-Path (Join-Path $Templates 'azureBoards-failure-report.yaml') | Should -BeFalse
+        }
     }
 }

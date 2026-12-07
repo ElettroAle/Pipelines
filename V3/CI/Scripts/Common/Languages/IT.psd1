@@ -143,6 +143,14 @@
     ResourceGroupTable = @{ Group = 'Gruppo di risorse'; Content = 'Contenuto'; Module = 'Modulo' }
     TextLanguage   = 'italiano'
     AdrSections    = @('Contesto e problema', 'Opzioni considerate', 'Esito della decisione')
+    AdrTaskSections = @('Contesto e problema', 'Fattori decisionali', 'Opzioni considerate', 'Esito della decisione')
+    TaskDecision   = @{
+        Missing = 'decisione tecnica mancante'
+        MissingSection = 'sezione mancante ''{0}'''
+        SectionOrder = 'sezioni fuori ordine: ''{0}'' prima di ''{1}'''
+        Superseded = 'la decisione sostituita ''{0}'' non e'' una decisione accettata del corpus'
+        SupersessionUnchecked = 'Corpus delle decisioni non indicato (decisionsRepository): la sostituzione di una decisione non si verifica'
+    }
     StyleRuleParts = @{ Common = 'Regole'; Sections = 'Regole delle sezioni'; Decisions = 'Regole delle decisioni' }
     AdrVersionsSection = 'Versioni'
     AdrSupersedesLabel = 'Sostituisce'
@@ -169,7 +177,6 @@
         Required = 'obbligatorio'
         MissingVariable = 'la variabile `{0}` del modulo `{1}`'; MissingOutput = 'l''output `{0}` del modulo `{1}`'
         MissingEndpoint = 'l''endpoint `{0}` dell''API `{1}`'; MissingTask = 'il task `{0}`'
-        BugTitle = 'Reference di {0}: voci senza descrizione'
-        BugText = 'La reference generata dal codice di {0} ha voci senza descrizione. Si descrivono nel codice: il Bug si aggiorna a ogni generazione finche'' l''elenco non e'' vuoto.'
+        MissingDescription = '{0}: {1} senza descrizione'
     }
 }

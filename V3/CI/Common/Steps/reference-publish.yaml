@@ -9,10 +9,10 @@
 # Taskfile di go-task (ogni task non interno con descrizione e parametri) e la pagina radice con le
 # release notes. Accanto alle pagine scrive l'indice delle voci in .attachments/<wikiRoot>/, che
 # publish-arc42-wiki.yaml legge con referenceRoot, e collega alla reference la prima menzione di ogni
-# voce nelle pagine sotto linkRoots. Un commit solo nella wiki. Ogni repository con voci senza
-# descrizione (variabili e output dei moduli, endpoint, task) ha un work item di tipo workItemType
-# che le elenca: si apre alla prima generazione e si riscrive alle successive finche' resta aperto.
-# L'identita' della build deve contribuire alla wiki e creare e modificare work item.
+# voce nelle pagine sotto linkRoots. Un commit solo nella wiki. Una voce senza descrizione (variabili e
+# output dei moduli, endpoint, task) fa fallire il passo prima di scrivere la wiki, con l'elenco delle voci
+# e del loro repository; la verifica sulla PR (quality-reference.yaml) le ferma prima. Il passo non scrive
+# sulla board. L'identita' della build deve contribuire alla wiki.
 #
 # Riusato da:
 #   il consumer, nel job che segue l'integrazione nel ramo principale dei repository sorgente
@@ -25,13 +25,12 @@
 #   wikiRoot           → pagina sotto cui nasce la reference (default: Reference)
 #   wikiUrl            → indirizzo della wiki nei link (default: la wiki di progetto, <progetto>.wiki)
 #   modulesDirectory   → cartella dei moduli Terraform, uno per sottocartella (default: nessuna)
-#   modulesRepository  → repository dei moduli, nel work item delle voci senza descrizione
+#   modulesRepository  → repository dei moduli, nell'elenco delle voci senza descrizione
 #   taskfile           → Taskfile di go-task (default: nessuno)
-#   taskfileRepository → repository del Taskfile, nel work item delle voci senza descrizione
+#   taskfileRepository → repository del Taskfile, nell'elenco delle voci senza descrizione
 #   apis               → API: name, repository, documents (percorsi delle specifiche OpenAPI) (default: nessuna)
 #   releaseNotes       → release notes nella pagina radice: name, page (percorso della pagina nella wiki)
 #   linkRoots          → pagine della wiki, con le sottopagine, da collegare alla reference (default: nessuna)
-#   workItemType       → tipo del work item delle voci senza descrizione (default: Bug)
 #   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
 #
 # ─────────────────────────────────────────────────────────────────────────────
@@ -84,10 +83,6 @@ parameters:
     type: object
     default: []
 
-  - name: workItemType
-    type: string
-    default: 'Bug'
-
   - name: templatesDirectory
     type: string
     default: '$(Pipeline.Workspace)/pipeline-templates'
@@ -113,5 +108,4 @@ steps:
       REFERENCE_APIS: ${{ convertToJson(parameters.apis) }}
       REFERENCE_RELEASE_NOTES: ${{ convertToJson(parameters.releaseNotes) }}
       REFERENCE_LINK_ROOTS: ${{ join(';', parameters.linkRoots) }}
-      REFERENCE_WORK_ITEM_TYPE: ${{ parameters.workItemType }}
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)

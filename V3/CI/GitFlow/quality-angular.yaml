@@ -71,6 +71,14 @@ parameters:
     type: string
     default: 'dev'
 
+  - name: decisionsRepository
+    type: string
+    default: ''
+
+  - name: decisionsDirectory
+    type: string
+    default: 'docs/decisions'
+
   - name: pool
     type: object
     default:
@@ -92,6 +100,8 @@ stages:
       titleGateBranches: ${{ parameters.titleGateBranches }}
       sourcesGateMode: ${{ parameters.sourcesGateMode }}
       sourcesGateBranches: ${{ parameters.sourcesGateBranches }}
+      decisionsRepository: ${{ parameters.decisionsRepository }}
+      decisionsDirectory: ${{ parameters.decisionsDirectory }}
       buildAndTestSteps:
         - template: ../Common/Steps/angular-quality.yaml
         - template: ../Common/Steps/angular-sonar.yaml

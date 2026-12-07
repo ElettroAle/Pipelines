@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Un ramo dell'origin come archivio del lavoro pagato, indicizzato per impronta e condiviso da tutte le run di tutti i
-# rami: i file si aggiungono e non si riscrivono. Chi scrive costruisce il commit sopra l'ultimo stato letto; se
-# un'altra run ha scritto nel frattempo il push viene respinto, si rilegge il ramo e si riprova, cosi' nessuna voce si
-# perde.
+# Un ramo dell'origin come archivio del lavoro pagato, condiviso da tutte le run di tutti i rami: chi salva una voce
+# toglie quella che la sostituisce, cosi' il ramo tiene solo il lavoro in corso. Chi scrive costruisce il commit sopra
+# l'ultimo stato letto; se un'altra run ha scritto nel frattempo il push viene respinto, si rilegge il ramo e si
+# riprova, cosi' nessuna voce delle altre run si perde.
 
 $SideStoreAttempts = 5
 
@@ -43,14 +43,25 @@ function Restore-SideStoreFile([string]$Reference, [string]$Folder, [string]$Pat
     Invoke-SideStoreGit restore "--source=${Reference}:$Folder" --worktree -- $Path | Out-Null
 }
 
-# Files associa a ogni percorso del ramo un testo o un file del checkout da copiare com'e'.
-function New-SideStoreCommit([string]$Parent, [System.Collections.IDictionary]$Files, [string[]]$Message) {
+function Get-SideStorePaths([string]$Reference) {
+    if (-not $Reference) { return @() }
+    return @(Invoke-SideStoreGit -c core.quotePath=false ls-tree -r --name-only $Reference)
+}
+
+# Files associa a ogni percorso del ramo un testo o un file del checkout da copiare com'e'; i percorsi gia' nel ramo
+# che corrispondono a un'espressione di Removed si tolgono prima.
+function New-SideStoreCommit([string]$Parent, [System.Collections.IDictionary]$Files, [string[]]$Message, [string[]]$Removed = @()) {
     $index = Join-Path ([IO.Path]::GetTempPath()) "side-store-index-$(New-Guid)"
     $previous = $env:GIT_INDEX_FILE
     $written = [Collections.Generic.List[string]]::new()
     try {
         $env:GIT_INDEX_FILE = $index
         if ($Parent) { Invoke-SideStoreGit read-tree $Parent | Out-Null } else { Invoke-SideStoreGit read-tree --empty | Out-Null }
+        $obsolete = @(Invoke-SideStoreGit -c core.quotePath=false ls-files | Where-Object { $path = $_; $Removed | Where-Object { $path -match $_ } })
+        # A gruppi, per restare sotto il limite della riga di comando.
+        for ($start = 0; $start -lt $obsolete.Count; $start += 100) {
+            Invoke-SideStoreGit update-index --force-remove -- @($obsolete[$start..([math]::Min($start + 99, $obsolete.Count - 1))]) | Out-Null
+        }
         foreach ($path in $Files.Keys) {
             $content = $Files[$path]
             $source = if ($content -is [IO.FileInfo]) { $content.FullName } else {
@@ -77,12 +88,12 @@ function New-SideStoreCommit([string]$Parent, [System.Collections.IDictionary]$F
     }
 }
 
-function Save-SideStoreFiles([string]$Branch, [System.Collections.IDictionary]$Files, [string[]]$Message) {
+function Save-SideStoreFiles([string]$Branch, [System.Collections.IDictionary]$Files, [string[]]$Message, [string[]]$Removed = @()) {
     $reference = Get-SideStoreReference $Branch
     for ($attempt = 1; ; $attempt++) {
         $parent = "$(git rev-parse -q --verify "$reference^{commit}" 2>$null)".Trim()
         $global:LASTEXITCODE = 0
-        $commit = New-SideStoreCommit $parent $Files $Message
+        $commit = New-SideStoreCommit $parent $Files $Message $Removed
         try {
             Invoke-SideStoreGit push -q origin "${commit}:refs/heads/$Branch" | Out-Null
             Invoke-SideStoreGit update-ref $reference $commit | Out-Null

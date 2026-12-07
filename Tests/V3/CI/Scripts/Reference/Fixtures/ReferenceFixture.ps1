@@ -198,7 +198,6 @@ function Invoke-ReferenceScript([string]$ScriptPath, [string]$Sources, $Wiki, [h
             @{ name = 'BFF'; repository = 'Aidea.Dxp.Bff.Web'; documents = @((Join-Path $Sources 'openapi/bff.json')) })
         REFERENCE_RELEASE_NOTES       = ConvertTo-Json -InputObject @(@{ name = 'AI'; page = '/Release notes/AI' }, @{ name = 'BFF'; page = '/Release notes/BFF' }, @{ name = 'Frontend'; page = '/Release notes/Frontend' })
         REFERENCE_LINK_ROOTS          = 'Architettura;Guide'
-        REFERENCE_WORK_ITEM_TYPE      = ''
         SYSTEM_COLLECTIONURI          = 'https://dev.azure.com/Org/'
         SYSTEM_TEAMPROJECT            = 'Progetto'
         SYSTEM_ACCESSTOKEN            = ''

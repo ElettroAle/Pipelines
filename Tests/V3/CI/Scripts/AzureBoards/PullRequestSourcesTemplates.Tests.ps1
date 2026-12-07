@@ -180,6 +180,31 @@ Describe 'Funzionalità: Gate sulle fonti della PR nel modulo di quality GitFlow
         $job | Should -Match '(?m)^      - template: \.\./Steps/azureBoards-sources-verify\.yaml$'
     }
 
+    Context 'Scenario: il corpus delle decisioni arriva alla verifica (<Template>)' -ForEach @(
+        @{ Template = 'V3/CI/Agnostic/quality-sources.yaml'; Indent = '      ' }
+        @{ Template = 'V3/CI/GitFlow/Modules/quality.yaml'; Indent = '          ' }
+        @{ Template = 'V3/CI/Common/Jobs/quality-sources.yaml'; Indent = '          ' }
+        @{ Template = 'V3/CI/GitFlow/quality-dotNet.yaml'; Indent = '      ' }
+        @{ Template = 'V3/CI/GitFlow/quality-angular.yaml'; Indent = '      ' }
+    ) {
+        It 'Allora decisionsRepository e decisionsDirectory si dichiarano, con il loro default, e si inoltrano' {
+            $text = Get-TemplateText $Template
+            $text | Should -Match "(?m)^  - name: decisionsRepository\n    type: string\n    default: ''$"
+            Get-TemplateDefault $Template 'decisionsDirectory' | Should -Be 'docs/decisions'
+            $text | Should -Match ("(?m)^$Indent" + 'decisionsRepository: \$\{\{ parameters\.decisionsRepository \}\}$')
+            $text | Should -Match ("(?m)^$Indent" + 'decisionsDirectory: \$\{\{ parameters\.decisionsDirectory \}\}$')
+        }
+    }
+
+    It 'Scenario: lo step delle fonti passa il corpus delle decisioni allo script' {
+        $step = 'V3/CI/Common/Steps/azureBoards-sources-verify.yaml'
+        $text = Get-TemplateText $step
+        $text | Should -Match "(?m)^  - name: decisionsRepository\n    type: string\n    default: ''$"
+        Get-TemplateDefault $step 'decisionsDirectory' | Should -Be 'docs/decisions'
+        $text | Should -Match '(?m)^      DECISIONS_REPOSITORY: \$\{\{ parameters\.decisionsRepository \}\}$'
+        $text | Should -Match '(?m)^      DECISIONS_DIRECTORY: \$\{\{ parameters\.decisionsDirectory \}\}$'
+    }
+
     It 'Scenario: la pipeline agnostica delle fonti riusa lo stesso job' {
         $text = Get-TemplateText 'V3/CI/Agnostic/quality-sources.yaml'
         $text | Should -Match '(?m)^  - template: \.\./Common/Jobs/quality-sources\.yaml$'

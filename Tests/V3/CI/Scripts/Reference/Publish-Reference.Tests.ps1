@@ -8,8 +8,9 @@
     Gli scenari del requisito "La reference della piattaforma si genera dal codice". Le sorgenti sono i
     moduli Terraform, le specifiche OpenAPI e il Taskfile finti di Fixtures/ReferenceFixture.ps1; la wiki e'
     un repository git locale con un origin bare sul ramo wikiMaster; la board e' l'endpoint locale di
-    Azure DevOps dei test della registrazione delle decisioni. Lo script gira come in pipeline, in un
-    processo separato; terraform-docs si scarica alla prima esecuzione (TERRAFORM_DOCS_PATH lo evita).
+    Azure DevOps dei test della registrazione delle decisioni, che conserva le richieste: la pubblicazione non
+    ne manda nessuna. Lo script gira come in pipeline, in un processo separato; terraform-docs si scarica alla
+    prima esecuzione (TERRAFORM_DOCS_PATH lo evita).
 #>
 
 BeforeAll {
@@ -20,17 +21,6 @@ BeforeAll {
     if (-not $env:AGENT_TOOLSDIRECTORY) { $env:AGENT_TOOLSDIRECTORY = Join-Path ([IO.Path]::GetTempPath()) 'pester-reference-tools' }
     $Stub = Start-AzureDevOpsStub
     $BoardEnvironment = @{ SYSTEM_COLLECTIONURI = "$($Stub.Endpoint)/"; WIKI_URL = 'https://dev.azure.com/Org/Progetto/_wiki/wikis/Progetto.wiki' }
-    $NoOpenBug = @{ "POST /Progetto/_apis/wit/wiql" = @{ status = 200; body = @{ workItems = @() } }; 'POST /Progetto/_apis/wit/workitems/$Bug' = @{ status = 200; body = @{ id = 9001 } } }
-
-    function Get-CreatedBugs {
-        return @(Get-AzureDevOpsRequests $Stub | Where-Object { $_.Method -eq 'POST' -and $_.Path -like '*/wit/workitems/$Bug' } | ForEach-Object {
-                $operations = $_.Body | ConvertFrom-Json
-                [pscustomobject]@{
-                    Title = "$(($operations | Where-Object path -eq '/fields/System.Title').value)"
-                    Text  = "$(($operations | Where-Object path -eq '/fields/Microsoft.VSTS.TCM.ReproSteps').value)"
-                }
-            })
-    }
 }
 
 AfterAll {
@@ -43,7 +33,7 @@ Describe 'Reference generata dal codice' {
     BeforeAll {
         $Sources = New-ReferenceSources
         $Wiki = New-Wiki
-        Set-AzureDevOpsRoutes $Stub $NoOpenBug
+        Set-AzureDevOpsRoutes $Stub @{}
         $Generation = Invoke-ReferenceScript $ScriptPath $Sources $Wiki $BoardEnvironment
     }
 
@@ -125,8 +115,9 @@ Describe 'Reference generata dal codice' {
             Get-WikiPage $Wiki 'Reference/Moduli-Terraform/ServiceBus.md' | Should -Match ([regex]::Escape('- `azurerm_servicebus_topic.this`'))
         }
 
-        It 'nessun Bug nomina "azurerm_servicebus_topic"' {
-            @(Get-AzureDevOpsRequests $Stub | Where-Object { $_.Body -match 'azurerm_servicebus_topic' }) | Should -BeNullOrEmpty
+        It 'la risorsa non conta come voce senza descrizione e la board non riceve richieste' {
+            $Generation.Output | Should -Not -Match 'senza descrizione'
+            @(Get-AzureDevOpsRequests $Stub) | Should -BeNullOrEmpty
         }
     }
 
@@ -192,9 +183,9 @@ Describe 'Reference che cambia con il codice' {
     }
 
     Context 'voce senza descrizione: <Entry> in <Repository>' -ForEach @(
-        @{ Repository = 'Aidea.Dxp.Infrastructure'; Entry = 'la variabile <code>sku</code> del modulo <code>AppService</code>'
+        @{ Repository = 'Aidea.Dxp.Infrastructure'; Entry = 'la variabile `sku` del modulo `AppService`'
             Apply = { param($Sources) Add-Content -LiteralPath (Join-Path $Sources 'infrastructure/Common/Modules/AppService/variables.tf') "`nvariable `"sku`" {`n  type = string`n}`n" } }
-        @{ Repository = 'Aidea.Dxp.AI'; Entry = 'l&#39;endpoint <code>POST /conversations</code>'
+        @{ Repository = 'Aidea.Dxp.AI'; Entry = 'l''endpoint `POST /conversations` dell''API `API del Motore`'
             Apply = {
                 param($Sources)
                 $path = Join-Path $Sources 'openapi/engine-v2.json'
@@ -202,22 +193,24 @@ Describe 'Reference che cambia con il codice' {
                 $document.paths['/conversations'] = @{ post = @{ responses = @{ '201' = @{ description = 'Creata' } } } }
                 [IO.File]::WriteAllText($path, (ConvertTo-Json -Depth 20 -InputObject $document))
             } }
-        @{ Repository = 'Aidea.Dxp.Infrastructure'; Entry = 'il task <code>environment:prepare</code>'
+        @{ Repository = 'Aidea.Dxp.Infrastructure'; Entry = 'il task `environment:prepare`'
             Apply = {
                 param($Sources)
                 $path = Join-Path $Sources 'infrastructure/Taskfile.yml'
                 [IO.File]::WriteAllText($path, ([IO.File]::ReadAllText($path) -replace "    desc: 'Crea gli hard link di un ambiente \(richiede MODULE e ENV\)'`n", ''))
             } }
     ) {
-        It 'la board riceve un Bug che nomina la voce e il repository' {
-            Set-AzureDevOpsRoutes $Stub $NoOpenBug
+        It 'la pubblicazione fallisce nominando la voce e il repository, senza scrivere la wiki' {
+            Set-AzureDevOpsRoutes $Stub @{}
             & $Apply $Sources
+            $before = Get-WikiLastCommit $Wiki
             $result = Invoke-ReferenceScript $ScriptPath $Sources $Wiki $BoardEnvironment
-            $result.ExitCode | Should -Be 0 -Because $result.Output
-            @(Get-CreatedBugs | Where-Object { $_.Title -eq "Reference di ${Repository}: voci senza descrizione" -and $_.Text.Contains($Entry) }).Count | Should -Be 1 -Because (Get-CreatedBugs | ConvertTo-Json)
+            $result.ExitCode | Should -Be 1 -Because $result.Output
+            $result.Output | Should -Match ([regex]::Escape("##vso[task.logissue type=error]reference: ${Repository}: $Entry senza descrizione"))
+            (Get-WikiLastCommit $Wiki).Count | Should -Be $before.Count
+            @(Get-AzureDevOpsRequests $Stub) | Should -BeNullOrEmpty
         }
     }
-
 }
 
 Describe 'Scrittura della reference nella wiki' {
@@ -276,39 +269,32 @@ Describe 'Scrittura della reference nella wiki' {
     }
 }
 
-Describe 'Bug delle voci senza descrizione' {
-    BeforeEach {
-        $Sources = New-ReferenceSources
-        $Wiki = New-Wiki
-        Add-Content -LiteralPath (Join-Path $Sources 'infrastructure/Common/Modules/AppService/variables.tf') "`nvariable `"sku`" {`n  type = string`n}`n"
-    }
+# Lo scenario del Bug 2415 «La documentazione non apre work item» che riguarda la reference, con il testo dei criteri
+# di accettazione.
+Describe 'Funzionalità: La documentazione non apre work item e un passo che non riesce fa fallire la run' {
 
-    AfterEach {
-        Remove-Item -Recurse -Force $Sources, $Wiki.Root -ErrorAction SilentlyContinue
-    }
+    Context 'Scenario: Voci della reference senza descrizione fanno fallire la pubblicazione' {
+        BeforeAll {
+            $Sources = New-ReferenceSources
+            $Wiki = New-Wiki
+            Set-SourceFile $Sources 'infrastructure/Common/Modules/ServiceBus/outputs.tf' "output `"id`" {`n  value = azurerm_servicebus_topic.this.id`n}`n"
+            Set-AzureDevOpsRoutes $Stub @{}
+            $before = Get-WikiLastCommit $Wiki
+            $result = Invoke-ReferenceScript $ScriptPath $Sources $Wiki $BoardEnvironment
+            $after = Get-WikiLastCommit $Wiki
+            $boardRequests = @(Get-AzureDevOpsRequests $Stub)
+        }
 
-    It "il Bug aperto con lo stesso titolo si riscrive invece di aprirne un altro" {
-        Set-AzureDevOpsRoutes $Stub @{ "POST /Progetto/_apis/wit/wiql" = @{ status = 200; body = @{ workItems = @(@{ id = 77 }) } }; 'PATCH /Progetto/_apis/wit/workitems/77' = @{ status = 200; body = @{ id = 77 } } }
-        $result = Invoke-ReferenceScript $ScriptPath $Sources $Wiki $BoardEnvironment
-        $requests = Get-AzureDevOpsRequests $Stub
-        "$($result.ExitCode) $(@($requests | ForEach-Object Method) -join ',') $($requests[-1].Body -match 'la variabile <code>sku</code>')" | Should -Be '0 POST,PATCH True' -Because $result.Output
-    }
+        AfterAll {
+            Remove-Item -Recurse -Force $Sources, $Wiki.Root -ErrorAction SilentlyContinue
+        }
 
-    It 'la ricerca del Bug esclude i work item chiusi e cerca il tipo indicato' {
-        Set-AzureDevOpsRoutes $Stub @{ "POST /Progetto/_apis/wit/wiql" = @{ status = 200; body = @{ workItems = @() } }; 'POST /Progetto/_apis/wit/workitems/$Issue' = @{ status = 200; body = @{ id = 9002 } } }
-        $environment = $BoardEnvironment.Clone()
-        $environment.REFERENCE_WORK_ITEM_TYPE = 'Issue'
-        $result = Invoke-ReferenceScript $ScriptPath $Sources $Wiki $environment
-        $requests = Get-AzureDevOpsRequests $Stub
-        $query = ($requests[0].Body | ConvertFrom-Json).query
-        "$($result.ExitCode) $($query -match "WorkItemType\] = 'Issue'") $($query -match "NOT IN \('Closed', 'Done', 'Removed', 'Resolved'\)") $($requests[1].Body -match '/fields/System.Description')" | Should -Be '0 True True True' -Because $result.Output
-    }
-
-    It 'un repository senza voci da descrivere non tocca la board' {
-        Remove-Item (Join-Path $Sources 'infrastructure/Common/Modules/AppService/variables.tf')
-        New-ModuleSource $Sources 'AppService' 'azurerm_linux_web_app'
-        Set-AzureDevOpsRoutes $Stub $NoOpenBug
-        $result = Invoke-ReferenceScript $ScriptPath $Sources $Wiki $BoardEnvironment
-        "$($result.ExitCode) $(@(Get-AzureDevOpsRequests $Stub).Count)" | Should -Be '0 0' -Because $result.Output
+        It 'Allora il passo fallisce elencando le voci, senza scrivere la wiki e senza work item' {
+            $result.ExitCode | Should -Be 1 -Because $result.Output
+            $result.Output | Should -Match ([regex]::Escape('##vso[task.logissue type=error]reference: Aidea.Dxp.Infrastructure: l''output `id` del modulo `ServiceBus` senza descrizione'))
+            "$($after.Count) $($after.Message)" | Should -Be "$($before.Count) $($before.Message)"
+            Get-WikiPage $Wiki 'Reference.md' | Should -BeNullOrEmpty
+            $boardRequests | Should -BeNullOrEmpty
+        }
     }
 }

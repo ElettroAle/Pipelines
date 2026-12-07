@@ -6,14 +6,13 @@
 # task runner e la pagina radice con le release notes. Accanto alle pagine scrive l'indice delle voci, che
 # il collegamento dal testo legge, e collega alla reference le pagine sotto REFERENCE_LINK_ROOTS. Un commit
 # solo, ripetuto sopra l'ultimo commit della wiki se un'altra pipeline l'ha cambiata. Le voci senza
-# descrizione aprono o aggiornano un work item per repository (ReferenceBugs.ps1); le risorse dei moduli
-# non hanno descrizione e non ne aprono.
+# descrizione fanno fallire la pubblicazione prima di scrivere la wiki, elencate con il loro repository; le
+# risorse dei moduli non hanno descrizione e non contano.
 
 . "$PSScriptRoot/../Common/DocumentLanguage.ps1"
 . "$PSScriptRoot/../Common/WikiNames.ps1"
 . "$PSScriptRoot/ReferenceSources.ps1"
 . "$PSScriptRoot/ReferenceLinks.ps1"
-. "$PSScriptRoot/ReferenceBugs.ps1"
 
 $ErrorActionPreference = 'Stop'
 $MaxPushAttempts = 3
@@ -50,7 +49,6 @@ function Get-ReferenceSettings {
         WikiBranch          = Get-ReferenceSetting $env:WIKI_BRANCH 'wikiMaster'
         WikiRoot            = Get-ReferenceSetting $env:WIKI_ROOT $Labels.WikiRoot
         WikiUrl             = (Get-ReferenceSetting $env:WIKI_URL $defaultWikiUrl).TrimEnd('/')
-        WorkItemType        = Get-ReferenceSetting $env:REFERENCE_WORK_ITEM_TYPE 'Bug'
         CollectionUri       = $collectionUri
         Project             = $project
         AccessToken         = "$env:SYSTEM_ACCESSTOKEN"
@@ -130,10 +128,18 @@ function New-RootPage($Settings) {
     return ($lines -join "`n") + "`n"
 }
 
-function Add-Missing([System.Collections.IDictionary]$Missing, [string]$Repository, [string]$Entry) {
-    $key = if ($Repository) { $Repository } else { '?' }
+# Una voce senza descrizione si nomina con il repository che la contiene o, se il consumer non lo indica, con la
+# sorgente da cui e' letta.
+function Add-Missing([System.Collections.IDictionary]$Missing, [string]$Repository, [string]$Source, [string]$Entry) {
+    $key = if ($Repository) { $Repository } else { $Source }
     if (-not $Missing.Contains($key)) { $Missing[$key] = [System.Collections.Generic.List[string]]::new() }
     $Missing[$key].Add($Entry)
+}
+
+function Get-MissingDescriptions([System.Collections.IDictionary]$Missing) {
+    foreach ($repository in $Missing.Keys) {
+        foreach ($entry in $Missing[$repository]) { $Labels.MissingDescription -f $repository, $entry }
+    }
 }
 
 # Le pagine come percorsi della wiki (titoli) con il loro testo, l'indice delle voci e le voci senza descrizione.
@@ -150,8 +156,7 @@ function New-Reference($Settings) {
             $titles = @($root, $Labels.ModulesPage, $module.Name)
             $pages.Add([pscustomobject]@{ Titles = $titles; Content = (New-ModulePage $module) })
             $entries.Add([pscustomobject]@{ kind = 'module'; name = $module.Name; url = (Get-PageUrl $Settings $titles) })
-            foreach ($variable in @($module.Variables | Where-Object { -not $_.Description })) { Add-Missing $missing $Settings.ModulesRepository ($Labels.MissingVariable -f $variable.Name, $module.Name) }
-            foreach ($output in @($module.Outputs | Where-Object { -not $_.Description })) { Add-Missing $missing $Settings.ModulesRepository ($Labels.MissingOutput -f $output.Name, $module.Name) }
+            foreach ($entry in @(Get-ModuleMissingDescriptions $module $Labels)) { Add-Missing $missing $Settings.ModulesRepository $Settings.ModulesDirectory $entry }
         }
     }
 
@@ -162,7 +167,7 @@ function New-Reference($Settings) {
             $titles = @($root, $Labels.ApisPage, $api.name)
             $pages.Add([pscustomobject]@{ Titles = $titles; Content = (New-ApiPage $endpoints) })
             $entries.Add([pscustomobject]@{ kind = 'api'; name = $api.name; url = (Get-PageUrl $Settings $titles) })
-            foreach ($endpoint in @($endpoints | Where-Object { -not $_.Description })) { Add-Missing $missing $api.repository ($Labels.MissingEndpoint -f "$($endpoint.Method) $($endpoint.Path)", $api.name) }
+            foreach ($endpoint in @($endpoints | Where-Object { -not $_.Description })) { Add-Missing $missing $api.repository $api.name ($Labels.MissingEndpoint -f "$($endpoint.Method) $($endpoint.Path)", $api.name) }
         }
     }
 
@@ -170,10 +175,8 @@ function New-Reference($Settings) {
         $tasks = @(Read-TaskfileTasks $Settings.Taskfile)
         $titles = @($root, $Labels.TasksPage)
         $pages.Add([pscustomobject]@{ Titles = $titles; Content = (New-TasksPage $tasks) })
-        foreach ($task in $tasks) {
-            $entries.Add([pscustomobject]@{ kind = 'task'; name = $task.Name; url = (Get-PageUrl $Settings $titles) })
-            if (-not $task.Description) { Add-Missing $missing $Settings.TaskfileRepository ($Labels.MissingTask -f $task.Name) }
-        }
+        foreach ($task in $tasks) { $entries.Add([pscustomobject]@{ kind = 'task'; name = $task.Name; url = (Get-PageUrl $Settings $titles) }) }
+        foreach ($entry in @(Get-TaskMissingDescriptions $tasks $Labels)) { Add-Missing $missing $Settings.TaskfileRepository $Settings.Taskfile $entry }
     }
     return [pscustomobject]@{ Pages = $pages.ToArray(); Entries = $entries.ToArray(); Missing = $missing }
 }
@@ -265,16 +268,24 @@ function Publish-ToWiki($Settings, $Reference) {
 
 #endregion
 
+# Restituisce le voci senza descrizione: con una sola voce la wiki resta com'e'.
 function Publish-Reference {
     $settings = Get-ReferenceSettings
     if (-not $settings.WikiDirectory -or -not (Test-Path (Join-Path $settings.WikiDirectory '.git'))) { throw "WIKI_DIRECTORY non indica un checkout della wiki: '$($settings.WikiDirectory)'" }
     $reference = New-Reference $settings
+    $missing = @(Get-MissingDescriptions $reference.Missing)
+    if ($missing) { return $missing }
     Publish-ToWiki $settings $reference
-    Update-ReferenceBugs $settings $reference.Missing $Labels
+    return @()
 }
 
-try { Publish-Reference }
+try { $missing = @(Publish-Reference) }
 catch {
     Write-Host "##vso[task.logissue type=error]reference: $($_.Exception.Message)"
+    exit 1
+}
+if ($missing) {
+    $missing | ForEach-Object { Write-Host "##vso[task.logissue type=error]reference: $_" }
+    Write-Host "Reference non pubblicata: $($missing.Count) voci senza descrizione, la wiki resta com'e'"
     exit 1
 }

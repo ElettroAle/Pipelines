@@ -79,6 +79,31 @@ Describe 'reference-publish.yaml' {
     }
 }
 
+Describe 'reference-verify.yaml e quality-reference.yaml' {
+    BeforeAll {
+        $script:Step = Get-TemplateText 'V3/CI/Common/Steps/reference-verify.yaml'
+        $script:Job = Get-TemplateText 'V3/CI/Common/Jobs/quality-reference.yaml'
+    }
+
+    It 'lo step passa allo script tutte e sole le variabili che lo script legge, nel checkout della PR' {
+        $script = [IO.File]::ReadAllText((Join-Path $Root 'V3/CI/Scripts/Reference/Test-ReferenceDescriptions.ps1'))
+        $read = @([regex]::Matches($script, '\$env:([A-Z][A-Z0-9_]*)') | ForEach-Object { $_.Groups[1].Value }) + 'DOCUMENT_LANGUAGE', 'GATE_MODE' | Sort-Object -Unique
+        Get-EnvNames $Step | Should -Be $read
+        $Step | Should -Match "(?m)^      filePath: '\`$\{\{ parameters\.templatesDirectory \}\}/V3/CI/Scripts/Reference/Test-ReferenceDescriptions\.ps1'$"
+        $Step | Should -Match "(?m)^      workingDirectory: '\`$\{\{ parameters\.workingDirectory \}\}'$"
+        $Step | Should -Match "(?m)^  - name: mode\n    type: string\n    default: 'enforce'\n    values: \['off', 'warn', 'enforce'\]$"
+    }
+
+    It 'il job fa il checkout dei template e poi della PR, e inoltra allo step i parametri della verifica' {
+        $Job | Should -Match "(?m)^      - checkout: infrastructure\n        path: pipeline-templates\n        fetchDepth: 1\n\n      - checkout: self\n        path: s\n        fetchDepth: 1\n\n      - template: \.\./Steps/reference-verify\.yaml$"
+        foreach ($name in 'mode', 'language', 'modulesDirectory', 'taskfile') {
+            $Job | Should -Match "(?m)^  - name: $name$"
+            $Job | Should -Match "(?m)^          ${name}: \`$\{\{ parameters\.$name \}\}$"
+        }
+        $Job | Should -Match "(?m)^  - job: \`$\{\{ parameters\.name \}\}$"
+    }
+}
+
 Describe 'referenceRoot nella pubblicazione arc42' {
     It "l'entry point passa la radice della reference allo step, che la passa allo script" {
         "$((Get-TemplateText 'V3/CI/Agnostic/publish-arc42-wiki.yaml') -match 'referenceRoot: \$\{\{ parameters.referenceRoot \}\}') $((Get-TemplateText 'V3/CI/Common/Steps/arc42-wiki-publish.yaml') -match 'REFERENCE_ROOT: \$\{\{ parameters.referenceRoot \}\}')" | Should -Be 'True True'

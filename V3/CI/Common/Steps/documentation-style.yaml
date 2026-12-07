@@ -16,10 +16,11 @@
 # le sezioni e le decisioni del checkout nelle righe che differiscono da baseBranch (tutte le sezioni se cambiano le
 # regole della guida o un file di reference), scrive le correzioni validate nel checkout e non pubblica rami di PR.
 # Ogni giudizio (l'impronta SHA-256 del testo, della guida e del contesto prima e dopo le correzioni, i rilievi
-# residui e il testo corretto) va subito sul ramo judgementsBranch, unico per tutti i rami e indicizzato per
-# impronta; il registro cacheFile del checkout li riporta per file. Un file con l'impronta di un giudizio registrato
-# nel checkout, sul ramo judgementsBranch o nel ramo targetBranch riprende correzioni e rilievi senza chiamare il
-# modello: una run fallita, una run che non cambia nulla e la run di un altro ramo con lo stesso testo non pagano di
+# residui e il testo corretto) va subito sul ramo judgementsBranch, unico per tutti i rami, nella voce del file per
+# il ramo di destinazione, che sostituisce quella del giudizio precedente; il registro cacheFile del checkout li
+# riporta per file. Un file con l'impronta di un giudizio registrato nel checkout, in una voce del ramo
+# judgementsBranch di qualunque ramo di destinazione o nel ramo targetBranch riprende correzioni e rilievi senza
+# chiamare il modello: una run fallita, una run che non cambia nulla e la run di un altro ramo con lo stesso testo non pagano di
 # nuovo. I rilievi che restano dopo l'ultimo giro vanno in findingsFile, in Markdown, uno per riga con il
 # file e la regola, per la descrizione della PR (descriptionFile di azureRepos-pull-request.yaml): il passo non
 # fallisce per quelli, ne' per le regole che il modello, dopo la richiesta esplicita, giudica solo in parte: restano

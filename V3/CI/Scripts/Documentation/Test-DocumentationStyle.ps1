@@ -1197,17 +1197,39 @@ function Read-JudgementStores {
     )
 }
 
-# Il ramo dei giudizi li indicizza per impronta, non per ramo: la run di main ritrova quelli pagati dalla run di
-# staging sullo stesso testo, con le stesse regole e lo stesso contesto.
-function Find-SharedJudgement([string]$Reference, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$Glossary) {
-    $entry = Read-SideStoreJson $Reference "$Fingerprint.json"
-    if (-not $entry) { return $null }
-    if ($entry.output -eq $Fingerprint) { return $entry }
-    if ($entry.input -ne $Fingerprint -or -not (Test-SideStoreFile $Reference "$Fingerprint/$RelativePath")) { return $null }
-    $original = [IO.File]::ReadAllText($RelativePath)
-    Restore-SideStoreFile $Reference $Fingerprint $RelativePath
-    if ((Get-JudgementFingerprint $RelativePath $Profile $Glossary) -eq $entry.output) { return $entry }
-    [IO.File]::WriteAllText($RelativePath, $original)
+# Il ramo dei giudizi tiene l'ultimo giudizio di ogni file per ogni ramo di destinazione: <ramo>/<file>.json con le
+# impronte e i rilievi, e <ramo>/<file> con il testo corretto se il giudizio l'ha cambiato. La ripresa cerca l'impronta
+# fra le voci di tutti i rami: la run di main ritrova quelli pagati dalla run della bozza sullo stesso testo, con le
+# stesse regole e lo stesso contesto.
+# Le voci salvate sotto l'impronta, prima della voce per file, si tolgono al primo salvataggio.
+$LegacyJudgementEntry = '^[0-9a-f]{64}(\.json$|/)'
+
+function Read-SharedJudgementStore([string]$Reference) {
+    return @{ Reference = $Reference; Paths = @(Get-SideStorePaths $Reference) }
+}
+
+function Get-SharedJudgementBranches($Store, [string]$RelativePath) {
+    $suffix = "/$RelativePath.json"
+    $branches = @($Store.Paths | Where-Object { $_.EndsWith($suffix) } | ForEach-Object { $_.Substring(0, $_.Length - $suffix.Length) })
+    return @($branches | Where-Object { $_ -eq $runTargetBranch }) + @($branches | Where-Object { $_ -ne $runTargetBranch })
+}
+
+function Read-SharedJudgement([string]$Reference, [string]$Path) {
+    try { return Read-SideStoreJson $Reference $Path }
+    catch { return $null }
+}
+
+function Find-SharedJudgement($Store, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$Glossary) {
+    foreach ($branch in Get-SharedJudgementBranches $Store $RelativePath) {
+        $entry = Read-SharedJudgement $Store.Reference "$branch/$RelativePath.json"
+        if (-not $entry) { continue }
+        if ($entry.output -eq $Fingerprint) { return $entry }
+        if ($entry.input -ne $Fingerprint -or -not (Test-SideStoreFile $Store.Reference "$branch/$RelativePath")) { continue }
+        $original = [IO.File]::ReadAllText($RelativePath)
+        Restore-SideStoreFile $Store.Reference $branch $RelativePath
+        if ((Get-JudgementFingerprint $RelativePath $Profile $Glossary) -eq $entry.output) { return $entry }
+        [IO.File]::WriteAllText($RelativePath, $original)
+    }
     return $null
 }
 
@@ -1242,16 +1264,15 @@ function Write-JudgementCache([string]$Path, [hashtable]$Entries) {
     [IO.File]::WriteAllText([IO.Path]::GetFullPath($Path, (Get-Location).Path), (ConvertTo-Json -InputObject $ordered -Depth 5) + "`n")
 }
 
-# Ogni file giudicato va subito nel ramo dei giudizi, sotto l'impronta del testo prima e dopo le correzioni: una run
-# fallita dopo, o la run di un altro ramo con lo stesso testo, riprende correzioni e rilievi senza pagarli di nuovo.
+# Ogni file giudicato va subito nel ramo dei giudizi e sostituisce la voce del file per lo stesso ramo di
+# destinazione: una run fallita dopo, o la run di un altro ramo con lo stesso testo, riprende correzioni e rilievi senza
+# pagarli di nuovo.
 function Save-RunProgress($Entry, [string]$RelativePath) {
-    $record = ConvertTo-Json -InputObject $Entry -Depth 5
-    # Un giudizio senza correzioni ha la stessa impronta prima e dopo: un solo file.
-    $files = [ordered]@{}
-    $files["$($Entry.input).json"] = $record
-    $files["$($Entry.output).json"] = $record
-    if ($Entry.input -ne $Entry.output) { $files["$($Entry.input)/$RelativePath"] = Get-Item -LiteralPath $RelativePath }
-    try { Save-SideStoreFiles $judgementsBranch $files @("docs: record the style judgement of $RelativePath", $SkipCi) }
+    $entryPath = "$runTargetBranch/$RelativePath"
+    $files = [ordered]@{ "$entryPath.json" = ConvertTo-Json -InputObject $Entry -Depth 5 }
+    if ($Entry.input -ne $Entry.output) { $files[$entryPath] = Get-Item -LiteralPath $RelativePath }
+    $removed = @("^$([regex]::Escape($entryPath))(\.json)?$", $LegacyJudgementEntry)
+    try { Save-SideStoreFiles $judgementsBranch $files @("docs: record the style judgement of $RelativePath for $runTargetBranch", $SkipCi) $removed }
     catch {
         $script:UnsavedJudgements++
         Write-Host "##vso[task.logissue type=warning]giudizio di $RelativePath non salvato sul ramo ${judgementsBranch}: $($_.Exception.Message)"
@@ -1324,7 +1345,7 @@ function Get-RunStyleIssues {
     $openDecisions = Get-SectionFiles $decisionsDirectory | Where-Object { (Get-DecisionStatus $_.FullName) -notin $ClosedStatuses }
     $reviews += @($openDecisions | ForEach-Object { @{ File = $_; Profile = $decisionProfile } })
 
-    $shared = Update-SideStore $judgementsBranch
+    $shared = Read-SharedJudgementStore (Update-SideStore $judgementsBranch)
     $stores = Read-JudgementStores
     $judged = @{}
     $findings = [Collections.Generic.List[string]]::new()

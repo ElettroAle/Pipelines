@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ── CI Job: Quality — Reference Descriptions ──────────────────────────────────
+#
+# Job template condiviso della verifica delle descrizioni della reference sulla PR
+# (CI/Common/Steps/reference-verify.yaml): una voce senza descrizione non supera la PR del repository che la
+# contiene. Il consumer lo affianca alla verifica delle fonti (quality-sources.yaml) nella pipeline della PR.
+# Il checkout della PR viene dopo quello dei template, in s: un checkout spostato in s cancella le cartelle che
+# l'agente crea in s per gli altri repository.
+#
+# Il repo consumer dichiara il repository resource con alias `infrastructure`: lo script vive in questo repo.
+#
+# Parametri
+# ─────────
+#   name             → nome del job (default: ReferenceDescriptions)
+#   mode             → off | warn | enforce (default: enforce)
+#   language         → lingua dei rilievi, es. 'IT' o 'EN' (default: IT)
+#   modulesDirectory → cartella dei moduli Terraform, relativa al repository (default: nessuna)
+#   taskfile         → Taskfile di go-task, relativo al repository (default: nessuno)
+#   pool             → pool del job (default: hosted ubuntu-latest)
+#   timeoutInMinutes → timeout del job (default: 10)
+#   condition        → condition del job (default: succeeded())
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: name
+    type: string
+    default: 'ReferenceDescriptions'
+
+  - name: mode
+    type: string
+    default: 'enforce'
+    values: ['off', 'warn', 'enforce']
+
+  - name: language
+    type: string
+    default: 'IT'
+
+  - name: modulesDirectory
+    type: string
+    default: ''
+
+  - name: taskfile
+    type: string
+    default: ''
+
+  - name: pool
+    type: object
+    default:
+      vmImage: 'ubuntu-latest'
+
+  - name: timeoutInMinutes
+    type: number
+    default: 10
+
+  - name: condition
+    type: string
+    default: 'succeeded()'
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+jobs:
+  - job: ${{ parameters.name }}
+    displayName: 'Reference descriptions'
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+    condition: ${{ parameters.condition }}
+    steps:
+      - checkout: infrastructure
+        path: pipeline-templates
+        fetchDepth: 1
+
+      - checkout: self
+        path: s
+        fetchDepth: 1
+
+      - template: ../Steps/reference-verify.yaml
+        parameters:
+          mode: ${{ parameters.mode }}
+          language: ${{ parameters.language }}
+          modulesDirectory: ${{ parameters.modulesDirectory }}
+          taskfile: ${{ parameters.taskfile }}
