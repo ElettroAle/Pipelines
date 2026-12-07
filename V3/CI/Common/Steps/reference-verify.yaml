@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ── CI Step: Descrizioni della reference ─────────────────────────────────────
+#
+# Verifica sul checkout della PR che ogni voce della reference abbia la sua descrizione
+# (V3/CI/Scripts/Reference/Test-ReferenceDescriptions.ps1): le variabili e gli output dei moduli Terraform letti
+# con terraform-docs e i task non interni del Taskfile di go-task, con la stessa lettura della pubblicazione
+# (reference-publish.yaml). Ogni rilievo nomina la voce con il suo modulo o il Taskfile. terraform-docs si scarica
+# alla prima esecuzione sull'agente.
+#
+# Riusato da:
+#   CI/Common/Jobs/quality-reference.yaml
+#
+# Parametri
+# ─────────
+#   mode               → 'off' | 'warn' (segnala senza bloccare) | 'enforce' (default)
+#   language           → lingua dei rilievi, es. 'IT' o 'EN' (default: IT)
+#   modulesDirectory   → cartella dei moduli Terraform, uno per sottocartella, relativa al checkout (default: nessuna)
+#   taskfile           → Taskfile di go-task, relativo al checkout (default: nessuno)
+#   workingDirectory   → checkout della PR (default: $(Build.SourcesDirectory))
+#   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: mode
+    type: string
+    default: 'enforce'
+    values: ['off', 'warn', 'enforce']
+
+  - name: language
+    type: string
+    default: 'IT'
+
+  - name: modulesDirectory
+    type: string
+    default: ''
+
+  - name: taskfile
+    type: string
+    default: ''
+
+  - name: workingDirectory
+    type: string
+    default: '$(Build.SourcesDirectory)'
+
+  - name: templatesDirectory
+    type: string
+    default: '$(Pipeline.Workspace)/pipeline-templates'
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+steps:
+  - task: PowerShell@2
+    displayName: 'Reference descriptions (${{ parameters.mode }})'
+    inputs:
+      filePath: '${{ parameters.templatesDirectory }}/V3/CI/Scripts/Reference/Test-ReferenceDescriptions.ps1'
+      workingDirectory: '${{ parameters.workingDirectory }}'
+      pwsh: true
+    env:
+      GATE_MODE: ${{ parameters.mode }}
+      DOCUMENT_LANGUAGE: ${{ parameters.language }}
+      REFERENCE_MODULES_DIRECTORY: ${{ parameters.modulesDirectory }}
+      REFERENCE_TASKFILE: ${{ parameters.taskfile }}

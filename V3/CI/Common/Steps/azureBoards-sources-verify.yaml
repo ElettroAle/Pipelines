@@ -3,21 +3,26 @@
 # ── CI Step: Fonti della PR ──────────────────────────────────────────────────
 #
 # Verifica che la PR porti le fonti del proprio perche' (V3/CI/Scripts/AzureBoards/Test-PullRequestSources.ps1):
-# e' collegata ad almeno un Task, ogni Task porta l'ADR con le sezioni obbligatorie della lingua del
-# documento (in Markdown o in HTML, intestazioni di secondo livello) e il padre di ogni Task e' un
-# requisito (Requirement, User Story, Product Backlog Item) con i criteri di accettazione o un Bug con i
-# passi di riproduzione. Ogni rilievo nomina il work item e la parte mancante. La board si legge a ogni
-# run: dopo aver completato i work item basta rilanciare la build. L'identita' della build deve leggere i
-# work item e le PR del repository.
+# e' collegata ad almeno un Task, ogni Task porta la decisione che la registrazione accetterebbe
+# (V3/CI/Scripts/Adr/TaskDecision.ps1: in HTML o in Markdown, il titolo e le quattro sezioni del MADR della
+# lingua del documento in ordine, una sostituzione solo di una decisione accettata del corpus) e il padre di ogni
+# Task e' un requisito (Requirement, User Story, Product Backlog Item) con i criteri di accettazione o un Bug con
+# i passi di riproduzione. Ogni rilievo nomina il work item e il motivo. La board si legge a ogni run: dopo aver
+# completato i work item basta rilanciare la build. Il corpus si legge in main di decisionsRepository; senza, la
+# sostituzione non si verifica e il log lo dice. Una decisione in HTML scarica pandoc alla prima esecuzione
+# sull'agente. L'identita' della build deve leggere i work item, le PR del repository e il repository delle
+# decisioni.
 #
 # Riusato da:
 #   CI/Common/Jobs/quality-sources.yaml
 #
 # Parametri
 # ─────────
-#   mode               → 'off' | 'warn' (segnala senza bloccare) | 'enforce' (default)
-#   language           → lingua delle sezioni degli ADR, es. 'IT' o 'EN' (default: IT)
-#   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
+#   mode                → 'off' | 'warn' (segnala senza bloccare) | 'enforce' (default)
+#   language            → lingua delle sezioni degli ADR, es. 'IT' o 'EN' (default: IT)
+#   decisionsRepository → repository Azure Repos del corpus delle decisioni (default: nessuno)
+#   decisionsDirectory  → cartella del corpus nel repository delle decisioni (default: docs/decisions)
+#   templatesDirectory  → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -30,6 +35,14 @@ parameters:
   - name: language
     type: string
     default: 'IT'
+
+  - name: decisionsRepository
+    type: string
+    default: ''
+
+  - name: decisionsDirectory
+    type: string
+    default: 'docs/decisions'
 
   - name: templatesDirectory
     type: string
@@ -46,5 +59,7 @@ steps:
     env:
       GATE_MODE: ${{ parameters.mode }}
       DOCUMENT_LANGUAGE: ${{ parameters.language }}
+      DECISIONS_REPOSITORY: ${{ parameters.decisionsRepository }}
+      DECISIONS_DIRECTORY: ${{ parameters.decisionsDirectory }}
       PULL_REQUEST_ID: $(System.PullRequest.PullRequestId)
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)

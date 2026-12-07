@@ -62,6 +62,13 @@ function Read-TerraformModule([string]$Directory) {
     }
 }
 
+# Le voci senza descrizione, nominate con le etichette della lingua: la stessa regola per la pubblicazione e per la
+# verifica sulla PR. Le risorse dei moduli non hanno descrizione.
+function Get-ModuleMissingDescriptions($Module, $Labels) {
+    @($Module.Variables | Where-Object { -not $_.Description } | ForEach-Object { $Labels.MissingVariable -f $_.Name, $Module.Name })
+    @($Module.Outputs | Where-Object { -not $_.Description } | ForEach-Object { $Labels.MissingOutput -f $_.Name, $Module.Name })
+}
+
 function Read-TerraformModules([string]$Directory) {
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { throw "cartella dei moduli Terraform inesistente: $Directory" }
     return @(Get-ChildItem -LiteralPath $Directory -Directory | Sort-Object Name |
@@ -218,6 +225,10 @@ function Read-Taskfile([string]$Path, [string]$Namespace, [string[]]$InheritedVa
         $tasks += Read-Taskfile $includePath $prefix (@($globalVariables) + @(Get-YamlKeys (Get-YamlEntry $properties 'vars')))
     }
     return $tasks
+}
+
+function Get-TaskMissingDescriptions([object[]]$Tasks, $Labels) {
+    return @($Tasks | Where-Object { -not $_.Description } | ForEach-Object { $Labels.MissingTask -f $_.Name })
 }
 
 function Read-TaskfileTasks([string]$Path) {

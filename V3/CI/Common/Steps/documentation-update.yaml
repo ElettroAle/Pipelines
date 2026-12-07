@@ -9,9 +9,10 @@
 # fino a maxDrafts stesure. Il passo non apre PR ne' rami: scrive nel checkout, e la PR della run, aperta dal
 # consumer con azureRepos-pull-request.yaml dopo l'ultimo passo, porta i documenti e changeFile. changeFile registra
 # l'impronta SHA-256 del cambiamento documentato e i documenti scritti. Lo stesso esito, con i documenti scritti, va
-# subito sul ramo changesBranch, unico per tutti i rami, sotto l'impronta del cambiamento: se quel ramo o
-# changeFile del ramo targetBranch portano la stessa impronta, il passo riprende esito e documenti senza chiamare il
-# modello, anche se la run che li ha pagati e' fallita prima della PR. Esiti:
+# subito sul ramo changesBranch, unico per tutti i rami, nella voce del ramo targetBranch, che sostituisce quella
+# del cambiamento precedente: se una voce di quel ramo, di qualunque ramo di destinazione, o changeFile del ramo
+# targetBranch portano la stessa impronta, il passo riprende esito e documenti senza chiamare il modello, anche se la
+# run che li ha pagati e' fallita prima della PR. Esiti:
 #   - stesura accettata: i documenti riscritti e changeFile restano nel checkout;
 #   - stesure tutte scartate: i documenti non cambiano e il documento ha un solo work item di tipo workItemType, con
 #     il tag documentation-rejected, il cambiamento e i motivi, aggiornato a ogni run di ogni ramo e chiuso quando un

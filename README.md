@@ -235,11 +235,16 @@ extends:
 ### Verifica delle fonti di una PR (quality-sources)
 
 Build validation che lascia integrare una PR solo se porta le fonti del proprio perché: è collegata ad
-almeno un Task, ogni Task ha nella descrizione l'ADR con le sezioni MADR della lingua (intestazioni di
-secondo livello, in Markdown o in HTML) e il padre di ogni Task è un requisito (Requirement, User Story,
-Product Backlog Item) con i criteri di accettazione o un Bug con i passi di riproduzione. Il contenuto
-dell'ADR non si giudica. Ogni rilievo nomina il work item e la parte mancante, es.
-`Task 1600: manca "Opzioni considerate"`.
+almeno un Task, ogni Task ha nella descrizione la sua decisione tecnica e il padre di ogni Task è un
+requisito (Requirement, User Story, Product Backlog Item) con i criteri di accettazione o un Bug con i
+passi di riproduzione. La decisione, in Markdown o in HTML convertito in Markdown, si verifica con la
+stessa funzione della registrazione nel corpus (`CI/Scripts/Adr/TaskDecision.ps1`): le sezioni MADR della
+lingua come intestazioni di secondo livello, nell'ordine (`Contesto e problema`, `Fattori decisionali`,
+`Opzioni considerate`, `Esito della decisione`), e la decisione che sostituisce, se la nomina, accettata
+nel corpus. Il corpus si legge dal ramo `main` del repository Azure Repos `decisionsRepository`, nella
+cartella `decisionsDirectory`; senza `decisionsRepository` la sostituzione non si verifica e il log lo
+dice. Ogni rilievo nomina il work item e la parte mancante, es.
+`Task 1600: sezione mancante 'Opzioni considerate'`.
 
 ```yaml
 trigger: none
@@ -257,6 +262,8 @@ extends:
   parameters:
     mode: 'enforce'                     # 'off' | 'warn' | 'enforce' (default)
     language: 'IT'                      # 'IT' (default) | 'EN'
+    decisionsRepository: 'Documentazione'  # repository del corpus delle decisioni (default: nessuno)
+    decisionsDirectory: 'docs/decisions'   # cartella del corpus (default: docs/decisions)
 ```
 
 - **Una pipeline, più repository.** La verifica non legge il codice della PR, solo la board: la stessa
@@ -275,7 +282,27 @@ extends:
       sourcesGateBranches: 'dev'        # rami di destinazione, separati da virgola (default: dev)
   ```
 - **Ripetizione.** La board si legge a ogni run: completati i work item, si rilancia la build.
-- **Permessi.** L'identità della build legge i work item e le PR del repository.
+- **Permessi.** L'identità della build legge i work item e le PR del repository e, con
+  `decisionsRepository`, il repository del corpus delle decisioni.
+
+### Verifica delle descrizioni della reference (quality-reference)
+
+Job della PR che lascia integrare il codice solo se ogni voce della reference generata ha la sua
+descrizione: le variabili e gli output dei moduli Terraform di `modulesDirectory` e i task non interni
+del Taskfile di go-task `taskfile`, letti come li legge la pubblicazione della reference
+(`reference-publish.yaml`). Ogni rilievo nomina la sorgente e la voce, es.
+``modules: la variabile `nome` del modulo `rete` senza descrizione``. Il job
+(`CI/Common/Jobs/quality-reference.yaml`) fa il checkout dei template e della PR ed esegue lo step
+`CI/Common/Steps/reference-verify.yaml`; il consumer lo affianca alle altre verifiche della PR.
+
+```yaml
+jobs:
+  - template: V3/CI/Common/Jobs/quality-reference.yaml@infrastructure
+    parameters:
+      mode: 'enforce'                   # 'off' | 'warn' | 'enforce' (default)
+      modulesDirectory: 'modules'       # cartella dei moduli Terraform (default: nessuna)
+      taskfile: 'Taskfile.yml'          # Taskfile di go-task (default: nessuno)
+```
 
 ### Verifica della documentazione (quality-arc42, quality-docs)
 
@@ -299,8 +326,8 @@ parametri di formato e senza condizioni sul formato.
 | `mermaid-verify.yaml` | `Test-MermaidDiagrams.ps1` | diagrammi Mermaid validi, nel documento e nelle decisioni | Mermaid |
 | `flows-verify.yaml` | `Test-DiagramFlows.ps1`, con `Sync-DiagramLabels.ps1` e, con `endpoint`, `Repair-DiagramFlows.ps1` in modalità `fix` | flussi fatti degli elementi del modello C4, riconosciuti per identificativo, e delle classi delle decisioni; in una PR, diagrammi allineati ai nomi del modello e riparati da un modello linguistico quando il modello C4 toglie o aggiunge elementi | C4, Mermaid |
 | `documentation-verify.yaml` | `Test-Documentation.ps1` | rimandi esistenti, soglie numeriche di leggibilità | nessun formato |
-| `documentation-style.yaml` | `Test-DocumentationStyle.ps1` | giudizio dello stile con la guida del repository; con `baseBranch` e modalità `fix`, nella run che scrive il documento, i file che differiscono dal ramo di base corretti nel checkout, i giudizi ripresi per impronta senza modello e i rilievi residui in `findingsFile` | nessun formato |
-| `documentation-update.yaml` | `Update-Documentation.ps1` | nella run del documento un modello linguistico riscrive nel checkout i documenti che il cambiamento rispetto a `baseBranch` tocca, le verifiche indicate giudicano ogni stesura; l'esito di ogni cambiamento va sul ramo `changesBranch` (default `documentation-changes`), unico per tutti i rami, e con `changeFile` riprende senza modello il testo già pagato per la stessa impronta, anche da una run fallita prima della PR; un rifiuto a ogni stesura ha un solo work item su tutti i rami, chiuso dal primo aggiornamento riuscito; con il modello non disponibile il passo fallisce | nessun formato |
+| `documentation-style.yaml` | `Test-DocumentationStyle.ps1` | giudizio dello stile con la guida del repository; con `baseBranch` e modalità `fix`, nella run che scrive il documento, i file che differiscono dal ramo di base corretti nel checkout, una voce per file e ramo di destinazione sul ramo dei giudizi, i giudizi ripresi per impronta senza modello e i rilievi residui in `findingsFile` | nessun formato |
+| `documentation-update.yaml` | `Update-Documentation.ps1` | nella run del documento un modello linguistico riscrive nel checkout i documenti che il cambiamento rispetto a `baseBranch` tocca, le verifiche indicate giudicano ogni stesura; l'esito di ogni cambiamento va sul ramo `changesBranch` (default `documentation-changes`), unico per tutti i rami, in una sola voce per ramo di destinazione, e con `changeFile` riprende senza modello il testo già pagato per la stessa impronta, anche da una run fallita prima della PR; un rifiuto a ogni stesura ha un solo work item su tutti i rami, chiuso dal primo aggiornamento riuscito; con il modello non disponibile il passo fallisce | nessun formato |
 | `adr-register.yaml` | `Register-Decisions.ps1` | nella run del documento l'ADR in Markdown di ogni Task arrivato nel ramo di integrazione dei repository sorgente dal punto di partenza di `baseBranch` entra nel corpus del checkout, accettato e senza modifiche al testo; un Task senza ADR, un ADR non in Markdown o una decisione respinta dalla verifica del corpus hanno un solo work item, chiuso quando la decisione entra; i Task con un work item di rifiuto aperto restano in coda e ogni run li riprende finché la decisione entra o il work item si chiude | MADR |
 | `documentation-sources.yaml` | `Write-DocumentSources.ps1` | in ogni run del documento, il ramo letto, il commit e l'albero git di ogni repository sorgente, il repository, il commit e l'albero git dei template che la scrivono e l'impronta SHA-256 di ogni file generato, nel file `.document-sources` del documento | nessun formato |
 | `documentation-promote.yaml` | `Promote-Documentation.ps1` | all'inizio della run del ramo principale, se ogni repository sorgente arriva con l'albero registrato dalla bozza e i template hanno l'albero di quelli che l'hanno scritta, il documento della bozza entra nel checkout e i passi del modello, delle decisioni, del testo e delle correzioni non girano | nessun formato |
@@ -988,7 +1015,7 @@ albero in `Tests/V3/CI/Scripts/`, con le fixture accanto ai test che le usano.
 | `CI/Scripts/C4/Write-C4ModelText.ps1` | Testo del modello C4 di tutto il sistema (`c4-describe.yaml`): stesure del modello linguistico (`C4_TEXT_PROVIDER`) corrette in modo deterministico o rimandate al modello, catalogo unico di persone e sistemi esterni controllato dal modello, revisione di tutto il modello con prove verificate nella configurazione di produzione, testo salvato un container alla volta e ripreso al rilancio, correzioni elencate |
 | `CI/Scripts/C4/Export-C4CodeModel.ps1` | Parte del modello C4 generata dai frammenti di un repository sorgente e dal testo del sistema (`c4-generate.yaml`), con il contesto delle persone e dei sistemi esterni: errore sui file di progetto che nessun lettore legge, confronto in modalità `check` |
 | `CI/Scripts/AzureBoards/Publish-FailureReport.ps1`, `FailureReport.ps1`, `FailureWorkItems.ps1` | Guasti sulla board (`azureBoards-failure-report.yaml`): primo passo fallito della timeline e suo errore senza numeri e identificativi come causa, un work item per causa con il tag `failure:<impronta>` aggiornato con un commento a ogni run e chiuso dalla prima run riuscita; gli stessi work item per causa servono i rifiuti della registrazione delle decisioni e dell'aggiornamento della documentazione; i work item aperti ritrovati dal testo del titolo, con id e titolo, e il cambio del titolo con un commento |
-| `CI/Scripts/AzureBoards/Test-PullRequestSources.ps1`, `PullRequestSources.ps1` | Fonti di una PR (`azureBoards-sources-verify.yaml`): almeno un Task collegato, ADR del Task con le sezioni MADR della lingua in Markdown o HTML, padre requisito con i criteri di accettazione o Bug con i passi di riproduzione; ogni rilievo nomina il work item e la parte mancante |
+| `CI/Scripts/AzureBoards/Test-PullRequestSources.ps1`, `PullRequestSources.ps1` | Fonti di una PR (`azureBoards-sources-verify.yaml`): almeno un Task collegato, decisione del Task in Markdown o HTML verificata con `Adr/TaskDecision.ps1` (sezioni MADR del Task nell'ordine, decisione sostituita accettata nel corpus di `DECISIONS_REPOSITORY`), padre requisito con i criteri di accettazione o Bug con i passi di riproduzione; ogni rilievo nomina il work item e la parte mancante |
 | `CI/Scripts/AzureRepos/Publish-PullRequest.ps1` | Porta su un ramo le cartelle che la pipeline ha scritto e apre una PR Azure Repos (`azureRepos-pull-request.yaml`), con completamento automatico, cancellazione del ramo e bozza a scelta: riparte dai commit già sul ramo, fuori dalle cartelle prevale la destinazione o, se diverso, il ramo di base del checkout, nessuna PR senza differenze, una PR attiva si aggiorna, descrizione completata da un file |
 | `CI/Scripts/Arc42/Publish-Arc42Wiki.ps1` | Pubblica un documento arc42 nella wiki di progetto (`publish-arc42-wiki.yaml`): una pagina per sezione, le decisioni sotto la sezione 9 con lo stato, le viste C4 come immagini C4-PlantUML, un commit solo che non tocca le altre pagine; con la cartella della bozza, le pagine sorelle in bozza di quelle che la bozza cambia |
 | `CI/Scripts/Mermaid/Test-MermaidDiagrams.ps1` | Diagrammi Mermaid delle sezioni e delle decisioni (`mermaid-verify.yaml`): errore con sezione, file e riga |
@@ -998,9 +1025,9 @@ albero in `Tests/V3/CI/Scripts/`, con le fixture accanto ai test che le usano.
 | `CI/Scripts/Mermaid/Sync-DiagramLabels.ps1` | Diagrammi allineati al modello C4 (`flows-verify.yaml` in modalità `fix`): alias e etichette dei partecipanti e nomi dei riquadri dal modello, migrazione dei partecipanti scritti per nome con il modello del ramo base, commit sul ramo della PR |
 | `CI/Scripts/Mermaid/DiagramModel.ps1` | Elementi del modello C4 per identificativo del DSL, partecipanti e riquadri dei diagrammi di sequenza riconosciuti e riscritti con i nomi del modello |
 | `CI/Scripts/Documentation/Test-Documentation.ps1` | Controlli comuni a ogni documento (`documentation-verify.yaml`): rimandi esistenti, soglie numeriche di leggibilità |
-| `CI/Scripts/Documentation/Update-Documentation.ps1`, `DocumentationUpdate.ps1` | Aggiornamento della documentazione (`documentation-update.yaml`) con il modello linguistico (`DOCS_UPDATE_PROVIDER`): cambiamento come differenza fra il ramo di base e il checkout, file nuovi compresi; impronta del cambiamento nel file del cambiamento e nel ramo delle stesure, e ripresa senza modello del testo già pagato per la stessa impronta; ramo delle stesure scritto con `Common/SideBranchStore.ps1`; stesure giudicate dalle verifiche indicate, scartate solo per rilievi nuovi e rimandate con i motivi; versione nuova delle decisioni cambiate con la voce che nomina l'origine; un solo work item per ramo per un aggiornamento respinto a ogni stesura; con il modello non disponibile nulla cambia e il passo fallisce |
+| `CI/Scripts/Documentation/Update-Documentation.ps1`, `DocumentationUpdate.ps1` | Aggiornamento della documentazione (`documentation-update.yaml`) con il modello linguistico (`DOCS_UPDATE_PROVIDER`): cambiamento come differenza fra il ramo di base e il checkout, file nuovi compresi; impronta del cambiamento nel file del cambiamento e nel ramo delle stesure, una voce per ramo di destinazione che sostituisce la precedente, e ripresa senza modello del testo già pagato per la stessa impronta, cercata fra le voci di tutti i rami; ramo delle stesure scritto con `Common/SideBranchStore.ps1`; stesure giudicate dalle verifiche indicate, scartate solo per rilievi nuovi e rimandate con i motivi; versione nuova delle decisioni cambiate con la voce che nomina l'origine; un solo work item per ramo per un aggiornamento respinto a ogni stesura; con il modello non disponibile nulla cambia e il passo fallisce |
 | `CI/Scripts/Documentation/Write-DocumentSources.ps1`, `Promote-Documentation.ps1`, `Test-DocumentSources.ps1`, `DocumentSources.ps1` | Sorgenti del documento (`documentation-sources.yaml`, `documentation-promote.yaml`, `document-sources-verify.yaml`): ramo letto, commit e albero git dei repository sorgente, repository, commit e albero git dei template e impronta SHA-256 dei file generati nel file delle sorgenti; promozione della bozza copiata nel checkout quando ogni repository arriva nel ramo principale con lo stesso albero e i template sono quelli che hanno scritto la bozza, con la variabile `documentationPromoted`; file generati confrontati con le impronte, senza rigenerare |
-| `CI/Scripts/Documentation/Test-DocumentationStyle.ps1` | Giudizio dello stile di un documento (`documentation-style.yaml`) con il modello linguistico (`STYLE_JUDGE_PROVIDER`) che riceve la guida di stile del repository come istruzioni; nella run del documento (`STYLE_BASE_BRANCH`) correzioni nel checkout, giudizi per impronta sul ramo `STYLE_JUDGEMENTS_BRANCH` (default `style-judgements`), unico per tutti i rami e scritto con `Common/SideBranchStore.ps1` da run concorrenti senza perdere voci, e rilievi residui in un file |
+| `CI/Scripts/Documentation/Test-DocumentationStyle.ps1` | Giudizio dello stile di un documento (`documentation-style.yaml`) con il modello linguistico (`STYLE_JUDGE_PROVIDER`) che riceve la guida di stile del repository come istruzioni; nella run del documento (`STYLE_BASE_BRANCH`) correzioni nel checkout, giudizi sul ramo `STYLE_JUDGEMENTS_BRANCH` (default `style-judgements`), una voce per file e ramo di destinazione ripresa per impronta da tutti i rami, unico per tutti i rami e scritto con `Common/SideBranchStore.ps1` da run concorrenti senza perdere voci, e rilievi residui in un file |
 | `CI/Scripts/LanguageModel/LanguageModel.ps1` | Contratto del modello linguistico dei passi di documentazione: `New-LanguageModel` crea il client del fornitore scelto (`foundry`, il default, o `anthropic`), `Invoke-LanguageModel` restituisce la risposta letta secondo lo schema e i token usati. Ogni altro file della cartella è il modulo di un fornitore |
 | `CI/Scripts/LanguageModel/Foundry.ps1` | Fornitore Foundry: chat completions Azure OpenAI con token Entra ID della Azure CLI, risposta in JSON schema stretto, livello di ragionamento, seme tolto se il deployment lo rifiuta |
 | `CI/Scripts/LanguageModel/Anthropic.ps1` | Fornitore Anthropic: API Messages a consumo con la chiave `ANTHROPIC_API_KEY` (senza chiave il passo fallisce nominandola), risposta in `output_config.format` JSON schema, livello di ragionamento in `output_config.effort`, `max_tokens` dichiarato dal passo o, senza, il massimo di uscita del modello letto dall'API dei modelli (`GET /v1/models/{modello}`, una lettura fallita è un errore); una richiesta che scade senza streaming, per il tempo massimo della richiesta o per un `timeout_error` dell'API, si ripete in streaming e la risposta si ricompone dagli eventi; un rifiuto o una risposta troncata sono errori |

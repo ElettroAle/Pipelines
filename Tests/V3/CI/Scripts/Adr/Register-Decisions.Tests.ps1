@@ -32,7 +32,7 @@ BeforeAll {
     }
 
     function New-TaskAdr([string]$Title, [string]$Extra = '') {
-        return "# $Title`n`n## Contesto e problema`n`nIl problema del lavoro.`n`n## Opzioni considerate`n`n- Una via`n- Un'altra via`n`n## Esito della decisione`n`nSi sceglie una via.$Extra"
+        return "# $Title`n`n## Contesto e problema`n`nIl problema del lavoro.`n`n## Fattori decisionali`n`n- Una regola del repository.`n`n## Opzioni considerate`n`n- Una via`n- Un'altra via`n`n## Esito della decisione`n`nSi sceglie una via.$Extra"
     }
 
     function New-DecisionsRepository([hashtable]$Files = @{}, [switch]$WithoutBaseline) {
@@ -228,9 +228,9 @@ Describe 'Register-Decisions' {
 
     It 'apre un work item <motivo> e lascia il corpus com''era' -ForEach @(
         @{ motivo = 'decisione tecnica mancante'; Description = ''; Format = 'markdown' }
-        @{ motivo = 'decisione non in Markdown'; Description = '<h2>Contesto e problema</h2>'; Format = 'html' }
-        @{ motivo = 'sostituzione non reciproca'; Description = "# Sostituisce nulla`n`n## Contesto e problema`n`nTesto.`n`n## Opzioni considerate`n`n- Una`n`n## Esito della decisione`n`nUna.`n`nSostituisce 0042-inesistente."; Format = 'markdown' }
-        @{ motivo = "sezione mancante 'Esito della decisione'"; Description = "# Senza esito`n`n## Contesto e problema`n`nTesto.`n`n## Opzioni considerate`n`n- Una"; Format = 'markdown' }
+        @{ motivo = "sezione mancante 'Fattori decisionali'"; Description = '<h2>Contesto e problema</h2><p>Testo.</p><h2>Opzioni considerate</h2><h2>Esito della decisione</h2>'; Format = 'html' }
+        @{ motivo = "la decisione sostituita '0042-inesistente' non e' una decisione accettata del corpus"; Description = "# Sostituisce nulla`n`n## Contesto e problema`n`nTesto.`n`n## Fattori decisionali`n`nUna regola.`n`n## Opzioni considerate`n`n- Una`n`n## Esito della decisione`n`nUna.`n`nSostituisce 0042-inesistente."; Format = 'markdown' }
+        @{ motivo = "sezione mancante 'Esito della decisione'"; Description = "# Senza esito`n`n## Contesto e problema`n`nTesto.`n`n## Fattori decisionali`n`nUna regola.`n`n## Opzioni considerate`n`n- Una"; Format = 'markdown' }
     ) {
         $script:Repository = New-DecisionsRepository
         Set-RegistrationEnvironment
@@ -437,8 +437,6 @@ Describe 'Register-Decisions' {
         ConvertTo-Slug 'Perché l''identità è unica' | Should -Be 'perche-l-identita-e-unica'
         ConvertTo-Slug '!!!' | Should -Be 'decisione'
         (ConvertTo-Slug ('parola ' * 30)).Length | Should -BeLessOrEqual 60
-        Get-DecisionTitle ([pscustomobject]@{ Title = 'Titolo del Task'; Description = "## Contesto e problema`n`nTesto." }) | Should -Be 'Titolo del Task'
-        Get-DecisionTitle ([pscustomobject]@{ Title = 'Titolo del Task'; Description = "# Il **titolo** dell'ADR`n" }) | Should -Be "Il titolo dell'ADR"
     }
 
     It 'legge le sorgenti con e senza ramo di sviluppo e rifiuta una configurazione senza sorgenti' {
@@ -608,8 +606,8 @@ Describe 'Funzionalità: Ripresa delle decisioni non registrate' {
     Context 'Scenario: Un Task in coda ancora rifiutato per gli stessi motivi' {
         BeforeAll {
             Invoke-QueueRun @(Direct 1328 @(1626) '2025-12-12T10:00:00Z') @{
-                1626 = @{ Description = '<h2>Contesto e problema</h2>'; Format = 'html'; PullRequests = @(1328) }
-            } @(Rejection 8206 1626)
+                1626 = @{ Description = '<div><br></div>'; Format = 'html'; PullRequests = @(1328) }
+            } @(Rejection 8206 1626 'decisione tecnica mancante')
         }
 
         It 'Allora il work item non riceve né commento né modifica' {
@@ -621,7 +619,7 @@ Describe 'Funzionalità: Ripresa delle decisioni non registrate' {
         It 'E l''esito è unchanged, senza pubblicazione, e il punto di partenza non si sposta' {
             $Outcome.Status | Should -Be 'unchanged'
             $Outcome.Publish | Should -BeFalse
-            $Outcome.Lines | Should -Contain '- Task 1626 ancora in coda (PR 1328 di Negozio.Infra): work item 8206, decisione non in Markdown'
+            $Outcome.Lines | Should -Contain '- Task 1626 ancora in coda (PR 1328 di Negozio.Infra): work item 8206, decisione tecnica mancante'
             (Get-Text '.decisions-baseline').Trim() | Should -Be $Baseline
         }
     }
@@ -629,7 +627,7 @@ Describe 'Funzionalità: Ripresa delle decisioni non registrate' {
     Context 'Scenario: Un Task in coda rifiutato per un motivo diverso' {
         BeforeAll {
             Invoke-QueueRun @(Direct 1329 @(1627) '2025-12-11T10:00:00Z') @{
-                1627 = @{ Description = "# Senza esito`n`n## Contesto e problema`n`nTesto.`n`n## Opzioni considerate`n`n- Una"; PullRequests = @(1329) }
+                1627 = @{ Description = "# Senza esito`n`n## Contesto e problema`n`nTesto.`n`n## Fattori decisionali`n`nUna regola.`n`n## Opzioni considerate`n`n- Una"; PullRequests = @(1329) }
             } @(Rejection 8207 1627)
         }
 
@@ -702,6 +700,65 @@ Describe 'Funzionalità: Ripresa delle decisioni non registrate' {
             @((Get-BoardItem 9001).tags) | Should -Be @('decision-rejected:1606')
             (Get-Text '.decisions-baseline').Trim() | Should -Not -Be $Baseline
             @($Requests | Where-Object { $_.Method -eq 'PATCH' }) | Should -BeNullOrEmpty
+        }
+    }
+}
+
+# Gli scenari del Bug 2415 «La documentazione apre Bug a posteriori e gira di notte: le verifiche vanno sulla PR» che
+# riguardano la registrazione, con il testo dei criteri di accettazione: un It per ogni Allora e ogni E. La decisione
+# del Task si verifica con la stessa funzione della verifica delle fonti della PR (ADR-2416); l'HTML passa da pandoc
+# vero, e PANDOC_PATH evita lo scaricamento.
+Describe 'Funzionalità: Le verifiche della documentazione stanno sulla PR' {
+    BeforeAll {
+        $script:Bug2415Repositories = [Collections.Generic.List[string]]::new()
+
+        function Invoke-Bug2415Run([hashtable]$WorkItems) {
+            $script:Repository = New-DecisionsRepository
+            $Bug2415Repositories.Add($script:Repository.Root)
+            Set-RegistrationEnvironment
+            Set-Board @(Direct 1360 @(1660)) $WorkItems | Out-Null
+            $script:Outcome = Invoke-Registration
+            $script:Registered = @(Get-NewDecisions)
+            $script:Content = if ($Registered) { [IO.File]::ReadAllText($Registered[0].FullName) -replace "`r`n", "`n" } else { '' }
+        }
+    }
+
+    AfterAll {
+        $Bug2415Repositories | ForEach-Object { Remove-Item -Recurse -Force $_ -ErrorAction SilentlyContinue }
+    }
+
+    Context 'Regola: La decisione di un Task si verifica con una sola funzione, sulla PR e nella registrazione' {
+
+        Context 'Scenario: Senza il titolo nella decisione vale il titolo del Task' {
+            BeforeAll {
+                $adr = (New-TaskAdr 'Da togliere') -replace '^# Da togliere\n\n', ''
+                Invoke-Bug2415Run @{ 1660 = @{ Title = 'Code durevoli per gli eventi'; Description = $adr } }
+            }
+
+            It 'Allora la decisione nel corpus ha come titolo il titolo del Task' {
+                $Outcome.Status | Should -Be 'registered'
+                $Registered.Name | Should -Be @('0004-code-durevoli-per-gli-eventi.md')
+                $Content | Should -Match "(?m)\A---\n(.*\n)*?---\n\n# Code durevoli per gli eventi\n\n## Contesto e problema\n"
+                @([regex]::Matches($Content, '(?m)^# ')).Count | Should -Be 1
+            }
+        }
+
+        Context 'Scenario: La decisione in HTML entra nel corpus in Markdown' {
+            BeforeAll {
+                $html = '<div><h1>Code <b>durevoli</b></h1><h2>Contesto e problema</h2><p>Gli eventi si perdono.</p><h2>Fattori decisionali</h2><ul><li>Una regola del repository.</li></ul>' +
+                '<h2>Opzioni considerate</h2><ul><li>Una coda</li><li>Una tabella</li></ul><h2>Esito della decisione</h2><p>Si sceglie <span style="color:red">la coda</span> &amp; il suo ritentativo.</p></div>'
+                Invoke-Bug2415Run @{ 1660 = @{ Title = 'Titolo del Task'; Description = $html; Format = 'html' } }
+            }
+
+            It 'Allora il corpus riceve la decisione convertita in Markdown, con data, Task e PR nel frontmatter' {
+                $Outcome.Status | Should -Be 'registered'
+                $Registered.Name | Should -Be @('0004-code-durevoli.md')
+                $Content | Should -Match "\A---\nstatus: accepted\nversion: 1\ndate: 2026-02-01\ntask: 1660\npull-request: 1360\n---\n\n# Code \*\*durevoli\*\*\n"
+                $Content | Should -Match '(?m)^## Fattori decisionali$'
+                $Content | Should -Match '(?m)^- Una coda$'
+                $Content | Should -Match '(?m)^Si sceglie la coda & il suo ritentativo\.$'
+                $Content | Should -Not -Match '<'
+            }
         }
     }
 }

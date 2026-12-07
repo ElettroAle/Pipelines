@@ -1813,14 +1813,13 @@ Describe "Giudizio dello stile nella run del documento (ADR-2234)" {
             "$(Invoke-Git -C $repository.Root log -1 --format=%s)".Trim() | Should -Be 'base'
         }
 
-        It "Nessun ramo di PR si pubblica: solo il ramo dei giudizi di tutti i rami, indicizzato per impronta" {
+        It "Nessun ramo di PR si pubblica: solo il ramo dei giudizi di tutti i rami, una voce per file e ramo di destinazione" {
             Get-OriginBranches $repository | Should -Be @('refs/heads/main', 'refs/heads/style-judgements')
             $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
             $entry.output | Should -Match '^[0-9a-f]{64}$'
-            foreach ($fingerprint in $entry.input, $entry.output) {
-                ((Invoke-Git -C $repository.Bare show "style-judgements:$fingerprint.json") -join "`n" | ConvertFrom-Json).output | Should -Be $entry.output
-            }
-            (Invoke-Git -C $repository.Bare show "style-judgements:$($entry.input)/docs/architecture/02-vincoli.md") -join "`n" | Should -BeLike '*I dati restano in Italia.*'
+            $stored = (Invoke-Git -C $repository.Bare show 'style-judgements:staging/docs/architecture/02-vincoli.md.json') -join "`n" | ConvertFrom-Json
+            "$($stored.input) $($stored.output)" | Should -Be "$($entry.input) $($entry.output)"
+            (Invoke-Git -C $repository.Bare show 'style-judgements:staging/docs/architecture/02-vincoli.md') -join "`n" | Should -BeLike '*I dati restano in Italia.*'
             Invoke-Git -C $repository.Bare log -1 --format=%B style-judgements | Should -Contain '[skip ci]'
         }
 
@@ -1925,8 +1924,8 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
             $files = @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements)
             $files | Should -Contain 'altra-run.json'
             $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
-            $files | Should -Contain "$($entry.output).json"
-            $files | Should -Contain "$($entry.input)/docs/architecture/02-vincoli.md"
+            $files | Should -Contain 'staging/docs/architecture/02-vincoli.md.json'
+            $files | Should -Contain 'staging/docs/architecture/02-vincoli.md'
         }
         finally {
             Remove-RunRepository $repository
@@ -1942,7 +1941,7 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
             $res.ExitCode | Should -Be 0 -Because $res.Output
             $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
             $entry.output | Should -Be $entry.input
-            @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements) | Should -Be @("$($entry.input).json")
+            @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements) | Should -Be @('staging/docs/architecture/02-vincoli.md.json')
         }
         finally { Remove-RunRepository $repository }
     }
@@ -2051,6 +2050,80 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
         ([regex]::Matches($template, '(?m)^        STYLE_BASE_BRANCH: \$\{\{ parameters\.baseBranch \}\}$')).Count | Should -Be 2
         ([regex]::Matches($template, '(?m)^        STYLE_FINDINGS_FILE: \$\{\{ parameters\.findingsFile \}\}$')).Count | Should -Be 2
         ([regex]::Matches($template, "(?m)^      condition: and\(succeeded\(\), ne\(variables\['documentationPromoted'\], 'True'\)\)$")).Count | Should -Be 2
+    }
+
+    It "Le voci salvate sotto l'impronta prima della voce per file si cancellano al primo salvataggio, le voci degli altri rami restano" {
+        Reset-Stub
+        $repository = New-RunRepository $Filled
+        $legacy = 'b' * 64
+        $store = "$($repository.Root)-store"
+        try {
+            New-Item -ItemType Directory -Force -Path "$store/$legacy/docs/architecture", "$store/staging/docs/architecture" | Out-Null
+            Set-Content -NoNewline -Path "$store/$legacy.json" -Value '{}'
+            Set-Content -NoNewline -Path "$store/$legacy/docs/architecture/02-vincoli.md" -Value 'vecchio'
+            Set-Content -NoNewline -Path "$store/staging/docs/architecture/02-vincoli.md.json" -Value 'non e'' json'
+            Invoke-Git init -q -b giudizi $store | Out-Null
+            Invoke-Git -C $store add -A | Out-Null
+            Invoke-Git -C $store -c user.name=t -c user.email=t@t commit -q -m 'voci precedenti' | Out-Null
+            Invoke-Git -C $store push -q $repository.Bare 'giudizi:refs/heads/style-judgements' | Out-Null
+            $res = Invoke-RunStyleCheck $repository @{ STYLE_RUN_TARGET_BRANCH = 'main' }
+            $res.ExitCode | Should -Be 0 -Because $res.Output
+            @(Get-StubRequests).Count | Should -BeGreaterThan 0
+            @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements) | Should -Be @('main/docs/architecture/02-vincoli.md.json', 'staging/docs/architecture/02-vincoli.md.json')
+        }
+        finally {
+            Remove-RunRepository $repository
+            Remove-Item -Recurse -Force $store -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Gli scenari del requisito «Le verifiche della documentazione stanno sulla PR» che riguardano il ramo dei giudizi,
+    # con il testo dei criteri di accettazione.
+    Describe "Funzionalità: Le verifiche della documentazione stanno sulla PR" {
+
+        Context "Scenario: Il ramo dei giudizi tiene una sola voce per file e ramo di destinazione" {
+            BeforeAll {
+                Reset-Stub
+                Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+                $repository = New-RunRepository $Filled
+                $previous = Invoke-RunStyleCheck $repository @{ STYLE_RUN_TARGET_BRANCH = 'main' }
+                New-RunCheckout $repository { param($d) Edit-Docs $d 'docs/architecture/02-vincoli.md' 'gira su Azure.' "gira su Azure.`n`nI dati restano in Europa." }
+                Reset-Stub
+                $current = Invoke-RunStyleCheck $repository @{ STYLE_RUN_TARGET_BRANCH = 'main' }
+                $entry = ([IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable)['docs/architecture/02-vincoli.md']
+            }
+
+            AfterAll { Remove-RunRepository $repository }
+
+            It "Allora il ramo dei giudizi ha per quel file e per main solo il nuovo giudizio" {
+                $previous.ExitCode | Should -Be 0 -Because $previous.Output
+                $current.ExitCode | Should -Be 0 -Because $current.Output
+                @(Get-StubRequests).Count | Should -BeGreaterThan 0
+                @(Invoke-Git -C $repository.Bare ls-tree -r --name-only style-judgements) | Should -Be @('main/docs/architecture/02-vincoli.md.json')
+                ((Invoke-Git -C $repository.Bare show 'style-judgements:main/docs/architecture/02-vincoli.md.json') -join "`n" | ConvertFrom-Json).output | Should -Be $entry.output
+            }
+        }
+
+        Context "Scenario: Un giudizio della bozza vale per main dopo la promozione" {
+            BeforeAll {
+                Reset-Stub
+                Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
+                $repository = New-RunRepository $Filled
+                $draft = Invoke-RunStyleCheck $repository @{ STYLE_RUN_TARGET_BRANCH = 'staging' }
+                New-RunCheckout $repository { param($d) Edit-Docs $d 'docs/architecture/02-vincoli.md' 'gira su Azure.' "gira su Azure.`n`nI dati restano in Italia." }
+                Reset-Stub
+                $main = Invoke-RunStyleCheck $repository @{ STYLE_RUN_TARGET_BRANCH = 'main' }
+            }
+
+            AfterAll { Remove-RunRepository $repository }
+
+            It "Allora il giudizio si riprende senza chiamare il modello" {
+                $draft.ExitCode | Should -Be 0 -Because $draft.Output
+                @(Get-StubRequests).Count | Should -Be 0
+                $main.Output | Should -Match 'docs/architecture/02-vincoli\.md: giudizio ripreso senza modello'
+                $main.ExitCode | Should -Be 0 -Because $main.Output
+            }
+        }
     }
 }
 

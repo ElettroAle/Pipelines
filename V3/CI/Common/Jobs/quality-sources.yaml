@@ -14,6 +14,8 @@
 #   name             → nome del job (default: PullRequestSources)
 #   mode             → off | warn | enforce (default: enforce)
 #   language         → lingua delle sezioni degli ADR, es. 'IT' o 'EN' (default: IT)
+#   decisionsRepository → repository Azure Repos del corpus delle decisioni (default: nessuno)
+#   decisionsDirectory  → cartella del corpus nel repository delle decisioni (default: docs/decisions)
 #   pool             → pool del job (default: hosted ubuntu-latest)
 #   timeoutInMinutes → timeout del job (default: 10)
 #   condition        → condition del job (default: succeeded())
@@ -33,6 +35,14 @@ parameters:
   - name: language
     type: string
     default: 'IT'
+
+  - name: decisionsRepository
+    type: string
+    default: ''
+
+  - name: decisionsDirectory
+    type: string
+    default: 'docs/decisions'
 
   - name: pool
     type: object
@@ -64,3 +74,5 @@ jobs:
         parameters:
           mode: ${{ parameters.mode }}
           language: ${{ parameters.language }}
+          decisionsRepository: ${{ parameters.decisionsRepository }}
+          decisionsDirectory: ${{ parameters.decisionsDirectory }}

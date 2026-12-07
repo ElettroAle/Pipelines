@@ -25,6 +25,8 @@
 #   titleGateBranches  → branch target, separati da virgola, su cui gira il gate (default: dev,staging,main)
 #   sourcesGateMode    → off | warn | enforce (default: off)
 #   sourcesGateBranches → branch target, separati da virgola, su cui gira il gate delle fonti (default: dev)
+#   decisionsRepository → repository del corpus delle decisioni per il gate delle fonti (default: nessuno)
+#   decisionsDirectory  → cartella del corpus nel repository delle decisioni (default: docs/decisions)
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -85,6 +87,14 @@ parameters:
     type: string
     default: 'dev'
 
+  - name: decisionsRepository
+    type: string
+    default: ''
+
+  - name: decisionsDirectory
+    type: string
+    default: 'docs/decisions'
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 stages:
@@ -122,6 +132,8 @@ stages:
         parameters:
           name: ValidatePRSources
           mode: ${{ parameters.sourcesGateMode }}
+          decisionsRepository: ${{ parameters.decisionsRepository }}
+          decisionsDirectory: ${{ parameters.decisionsDirectory }}
           pool: ${{ parameters.pool }}
           condition: >-
             and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.sourcesGateMode }}', 'off'),

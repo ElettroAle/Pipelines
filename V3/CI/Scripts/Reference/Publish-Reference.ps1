@@ -150,8 +150,7 @@ function New-Reference($Settings) {
             $titles = @($root, $Labels.ModulesPage, $module.Name)
             $pages.Add([pscustomobject]@{ Titles = $titles; Content = (New-ModulePage $module) })
             $entries.Add([pscustomobject]@{ kind = 'module'; name = $module.Name; url = (Get-PageUrl $Settings $titles) })
-            foreach ($variable in @($module.Variables | Where-Object { -not $_.Description })) { Add-Missing $missing $Settings.ModulesRepository ($Labels.MissingVariable -f $variable.Name, $module.Name) }
-            foreach ($output in @($module.Outputs | Where-Object { -not $_.Description })) { Add-Missing $missing $Settings.ModulesRepository ($Labels.MissingOutput -f $output.Name, $module.Name) }
+            foreach ($entry in @(Get-ModuleMissingDescriptions $module $Labels)) { Add-Missing $missing $Settings.ModulesRepository $entry }
         }
     }
 
@@ -170,10 +169,8 @@ function New-Reference($Settings) {
         $tasks = @(Read-TaskfileTasks $Settings.Taskfile)
         $titles = @($root, $Labels.TasksPage)
         $pages.Add([pscustomobject]@{ Titles = $titles; Content = (New-TasksPage $tasks) })
-        foreach ($task in $tasks) {
-            $entries.Add([pscustomobject]@{ kind = 'task'; name = $task.Name; url = (Get-PageUrl $Settings $titles) })
-            if (-not $task.Description) { Add-Missing $missing $Settings.TaskfileRepository ($Labels.MissingTask -f $task.Name) }
-        }
+        foreach ($task in $tasks) { $entries.Add([pscustomobject]@{ kind = 'task'; name = $task.Name; url = (Get-PageUrl $Settings $titles) }) }
+        foreach ($entry in @(Get-TaskMissingDescriptions $tasks $Labels)) { Add-Missing $missing $Settings.TaskfileRepository $entry }
     }
     return [pscustomobject]@{ Pages = $pages.ToArray(); Entries = $entries.ToArray(); Missing = $missing }
 }

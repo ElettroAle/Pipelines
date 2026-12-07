@@ -595,14 +595,15 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
 
         AfterAll { Remove-UpdateRepository $repository }
 
-        It 'La stesura accettata va nel ramo delle stesure sotto l impronta del cambiamento' {
+        It 'La stesura accettata va nel ramo delle stesure sotto il ramo di destinazione, con l impronta del cambiamento' {
             $first.Outcome.Status | Should -Be 'updated'
-            $record = (Invoke-Git -C $repository.Bare show "documentation-changes:$fingerprint/record.json") -join "`n" | ConvertFrom-Json
+            $record = (Invoke-Git -C $repository.Bare show "documentation-changes:staging/record.json") -join "`n" | ConvertFrom-Json
+            $record.change | Should -Be $fingerprint
             $record.status | Should -Be 'updated'
             @($record.documents) | Should -Be @($Section)
             $expected = [IO.Path]::GetTempFileName()
             [IO.File]::WriteAllText($expected, ($NewStrategy -replace "`r`n", "`n"))
-            try { "$(Invoke-Git -C $repository.Bare rev-parse "documentation-changes:$fingerprint/$Section")".Trim() | Should -Be "$(Invoke-Git hash-object --no-filters -- $expected)".Trim() }
+            try { "$(Invoke-Git -C $repository.Bare rev-parse "documentation-changes:staging/$Section")".Trim() | Should -Be "$(Invoke-Git hash-object --no-filters -- $expected)".Trim() }
             finally { Remove-Item $expected }
         }
 
@@ -649,6 +650,25 @@ Describe 'Ripresa dal ramo delle stesure (ADR-2232)' {
         finally { Remove-UpdateRepository $repository }
     }
 
+    It 'Le voci salvate sotto l impronta prima della voce per ramo si cancellano al primo salvataggio, le voci degli altri rami restano' {
+        $repository = New-UpdateRepository -Change $QueueChange
+        $legacy = 'a' * 64
+        $store = "$($repository.Root)-store"
+        try {
+            Write-Files ([ordered]@{ "$legacy/record.json" = '{"change":"' + $legacy + '"}'; "$legacy/$Section" = 'vecchio'; 'staging/record.json' = 'non e'' json'; 'staging/docs/a.md' = 'x' }) $store
+            Invoke-Git -C $store init -q -b changes | Out-Null
+            Save-Commit $store 'voci precedenti'
+            Invoke-Git -C $store push -q $repository.Bare 'changes:refs/heads/documentation-changes' | Out-Null
+            Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+            (Invoke-Update $repository @{ TargetBranch = 'main' }).Outcome.Status | Should -Be 'updated'
+            @(Invoke-Git -C $repository.Bare ls-tree -r --name-only documentation-changes) | Should -Be @("main/$Section", 'main/record.json', 'staging/docs/a.md', 'staging/record.json')
+        }
+        finally {
+            Remove-UpdateRepository $repository
+            Remove-Item -Recurse -Force $store -ErrorAction SilentlyContinue
+        }
+    }
+
     It 'Il ramo delle stesure e'' quello che il consumer indica, sotto un prefisso che possiede' {
         $repository = New-UpdateRepository -Change $QueueChange
         Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
@@ -688,6 +708,35 @@ Describe 'Funzionalità: Un documento, una run, una PR' {
         It 'E nessuna PR di riallineamento si apre' {
             @(Invoke-Git -C $repository.Bare for-each-ref --format='%(refname)') | Should -Be @('refs/heads/documentation-changes', 'refs/heads/main', 'refs/heads/staging')
             @(Get-BoardRequests $Board | Where-Object Path -NotMatch '/_apis/wit/wiql$') | Should -BeNullOrEmpty
+        }
+    }
+}
+
+# Lo scenario del requisito «Le verifiche della documentazione stanno sulla PR» che riguarda il ramo delle stesure, con
+# il testo dei criteri di accettazione.
+Describe 'Funzionalità: Le verifiche della documentazione stanno sulla PR' {
+
+    Context 'Scenario: Il ramo delle stesure tiene una sola voce per ramo di destinazione' {
+        BeforeAll {
+            $repository = New-UpdateRepository -Change $QueueChange
+            Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+            Invoke-Update $repository @{ TargetBranch = 'main' } | Out-Null
+            $previous = (Get-DocumentedChange $repository).change
+            Invoke-Git -C $repository.Root checkout -q -- . | Out-Null
+            Invoke-Git -C $repository.Root clean -fdq | Out-Null
+            Write-Files ([ordered]@{ $DecisionPath = New-DecisionText -Structure 'La classe `Coda` riceve i lavori. La classe `Conteggio` li conta.' }) $repository.Root
+            Reset-ModelEndpoint $Model @(New-Draft @(New-SectionDraft -Text $NewStrategy))
+            $result = Invoke-Update $repository @{ TargetBranch = 'main' }
+            $current = (Get-DocumentedChange $repository).change
+        }
+
+        AfterAll { Remove-UpdateRepository $repository }
+
+        It 'Allora il ramo delle stesure ha per main solo la voce del nuovo cambiamento' {
+            $result.Outcome.Status | Should -Be 'updated'
+            $current | Should -Not -Be $previous
+            @(Invoke-Git -C $repository.Bare ls-tree -r --name-only documentation-changes) | Should -Be @("main/$Section", 'main/record.json')
+            ((Invoke-Git -C $repository.Bare show 'documentation-changes:main/record.json') -join "`n" | ConvertFrom-Json).change | Should -Be $current
         }
     }
 }

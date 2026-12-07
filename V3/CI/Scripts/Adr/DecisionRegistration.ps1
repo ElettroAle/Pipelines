@@ -4,21 +4,20 @@
 # (Register-Decisions.ps1). Le integrazioni sono le PR completate nel ramo principale fra il punto di
 # partenza registrato nel ramo di base del documento e l'istante del server all'avvio: per un repository
 # con un ramo di sviluppo sono promozioni, e i Task vengono dalle PR di sviluppo che contengono. L'ADR del
-# Task, scritto in Markdown, entra nel corpus del checkout senza modifiche, accettato, con data, Task e PR nel
-# frontmatter: il passo non apre PR, la PR della run porta il corpus. Ogni Task da' una sola decisione. Una
-# bozza riparte dal ramo di base, e registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non
-# ancora nel ramo di base. Un Task senza ADR, un ADR non in Markdown o una decisione che la verifica del corpus
-# respinge lasciano il corpus com'era e hanno un solo work item per Task, aggiornato a ogni run e chiuso quando la
-# decisione entra. I Task con un work item di rifiuto aperto restano in coda: ogni run li riprende, con
-# l'integrazione ricostruita dalle loro PR, finche' la decisione entra o il work item si chiude. Il ramo di
-# integrazione dei repository sorgente e' SOURCE_BRANCH, di default il ramo di destinazione: un repository che
-# non ha quel ramo si legge su main.
+# Task, in HTML o in Markdown, si verifica con la regola della PR (TaskDecision.ps1) ed entra nel corpus del checkout
+# in Markdown, con il titolo del Task se non ne ha uno, accettato, con data, Task e PR nel frontmatter: il passo non
+# apre PR, la PR della run porta il corpus. Ogni Task da' una sola decisione. Una bozza riparte dal ramo di base, e
+# registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non ancora nel ramo di base. Una decisione
+# che quella regola o la verifica del corpus respingono lascia il corpus com'era e ha un solo work item per Task,
+# aggiornato a ogni run e chiuso quando la decisione entra. I Task con un work item di rifiuto aperto restano in coda:
+# ogni run li riprende, con l'integrazione ricostruita dalle loro PR, finche' la decisione entra o il work item si
+# chiude. Il ramo di integrazione dei repository sorgente e' SOURCE_BRANCH, di default il ramo di destinazione: un
+# repository che non ha quel ramo si legge su main.
 
-. "$PSScriptRoot/../Common/DocumentLanguage.ps1"
+. "$PSScriptRoot/TaskDecision.ps1"
 . "$PSScriptRoot/../AzureBoards/FailureWorkItems.ps1"
 
 $DecisionFilePattern = '^\d{4}-[a-z0-9-]+\.md$'
-$DecisionIdPattern = '\d{4}-[a-z0-9-]+'
 $ApiVersion = '7.1'
 $PageSize = 100
 $SlugLength = 60
@@ -313,23 +312,18 @@ function ConvertTo-Slug([string]$Title) {
     return 'decisione'
 }
 
-function Get-DecisionTitle($Task) {
-    $heading = $Task.Description -split "`r?`n" | Where-Object { $_ -match '^#\s+(.+?)\s*$' } | Select-Object -First 1
-    if ($heading -match '^#\s+(.+?)\s*$') { return ($Matches[1] -replace '[*_`]', '') }
-    return $Task.Title
+function Get-CorpusDecisionStatus($Corpus, [string]$Id) {
+    $path = Join-Path $Corpus.Directory "$Id.md"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    return Get-DecisionFrontmatterStatus ([IO.File]::ReadAllText($path))
 }
 
-function Get-SupersededDecision([string]$Text) {
-    $label = [regex]::Escape($DocumentLanguage.AdrSupersedesLabel)
-    if ($Text -match "(?im)^\W*$label\b[^\r\n]*?($DecisionIdPattern)") { return $Matches[1] }
-    return $null
-}
-
-function New-DecisionContent($Task, $Integration, [string]$Supersedes) {
-    $front = @('---', 'status: accepted', 'version: 1', "date: $($Integration.Closed.UtcDateTime.ToString('yyyy-MM-dd'))", "task: $($Task.Id)", "pull-request: $($Integration.PullRequest)")
+function New-DecisionContent($Decision, $Integration, [string]$Supersedes) {
+    $front = @('---', 'status: accepted', 'version: 1', "date: $($Integration.Closed.UtcDateTime.ToString('yyyy-MM-dd'))", "task: $($Decision.Task)", "pull-request: $($Integration.PullRequest)")
     if ($Integration.Promotion) { $front += "promotion: $($Integration.Promotion)" }
     if ($Supersedes) { $front += "supersedes: $Supersedes" }
-    $text = $Task.Description.TrimEnd() + "`n"
+    $text = $Decision.Markdown.TrimEnd() + "`n"
+    if (-not @(Get-DecisionHeadings $Decision.Markdown 1)) { $text = "# $($Decision.Title)`n`n$text" }
     return (($front + '---' + '') -join "`n") + "`n" + $text
 }
 
@@ -365,16 +359,18 @@ function Restore-Files([hashtable]$Originals) {
 }
 
 function Add-Decision($Settings, $Corpus, $Task, $Integration, [string[]]$KnownIssues) {
-    if (-not $Task.Description.Trim()) { return @{ Registered = $null; Reasons = @('decisione tecnica mancante') } }
-    if (-not $Task.IsMarkdown) { return @{ Registered = $null; Reasons = @('decisione non in Markdown') } }
+    $markdown = ConvertTo-DecisionMarkdown $Task.Description $Task.IsMarkdown
+    $reasons = @(Get-TaskDecisionIssues $markdown { param($Context, $Id) Get-CorpusDecisionStatus $Context $Id } $Corpus)
+    if ($reasons) { return @{ Registered = $null; Reasons = $reasons } }
 
+    $decision = @{ Task = $Task.Id; Markdown = $markdown; Title = Get-TaskDecisionTitle $markdown $Task.Title }
     $number = $Corpus.Last + 1
-    $id = '{0:D4}-{1}' -f $number, (ConvertTo-Slug (Get-DecisionTitle $Task))
+    $id = '{0:D4}-{1}' -f $number, (ConvertTo-Slug $decision.Title)
     $path = Join-Path $Corpus.Directory "$id.md"
-    $supersedes = Get-SupersededDecision $Task.Description
+    $supersedes = Get-SupersededDecision $markdown
     $originals = @{ $path = $null }
     New-Item -ItemType Directory -Force -Path $Corpus.Directory | Out-Null
-    [IO.File]::WriteAllText($path, (New-DecisionContent $Task $Integration $supersedes))
+    [IO.File]::WriteAllText($path, (New-DecisionContent $decision $Integration $supersedes))
     $replaced = if ($supersedes) { Join-Path $Corpus.Directory "$supersedes.md" }
     if ($replaced -and (Test-Path $replaced -PathType Leaf)) {
         $originals[$replaced] = [IO.File]::ReadAllText($replaced)

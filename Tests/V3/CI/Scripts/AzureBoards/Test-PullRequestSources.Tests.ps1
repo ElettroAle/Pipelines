@@ -6,7 +6,9 @@
 
 .DESCRIPTION
     Ogni test descrive una board locale (../Adr/Fixtures/AzureDevOpsStub.ps1) con la PR, i work item che
-    collega e i loro padri. La verifica gira come in pipeline, con il numero della PR nell'ambiente.
+    collega e i loro padri, e il corpus delle decisioni in main del repository che lo porta. La verifica gira come
+    in pipeline, con il numero della PR nell'ambiente. Una decisione in HTML passa da pandoc vero: PANDOC_PATH
+    evita lo scaricamento.
 #>
 
 BeforeAll {
@@ -16,16 +18,24 @@ BeforeAll {
     $script:Stub = Start-AzureDevOpsStub
     $script:Project = 'Progetto'
     $script:Repository = 'Negozio.Api'
+    $script:DecisionsRepository = 'Decisioni'
+    $script:MadrSections = @('Contesto e problema', 'Fattori decisionali', 'Opzioni considerate', 'Esito della decisione')
 
-    function New-Adr([string[]]$Sections = @('Contesto e problema', 'Opzioni considerate', 'Esito della decisione')) {
+    function New-Adr([string[]]$Sections = $MadrSections, [string]$Extra = '') {
         $body = @('# Una scelta', '') + @($Sections | ForEach-Object { "## $_"; ''; 'Testo.'; '' })
-        return $body -join "`n"
+        return ($body -join "`n") + $Extra
     }
 
-    function New-Item-Route([int]$Id, [string]$Type, [hashtable]$Fields = @{}, [int]$Parent = 0) {
+    function New-HtmlAdr([string[]]$Sections = $MadrSections) {
+        $body = @($Sections | ForEach-Object { "<h2>$_</h2><p>Testo&nbsp;del <span style=""color:red"">Task</span>.</p>" }) -join ''
+        return "<div><h1>Una <b>scelta</b></h1>$body</div>"
+    }
+
+    function New-Item-Route([int]$Id, [string]$Type, [hashtable]$Fields = @{}, [int]$Parent = 0, [string]$Format = '') {
         $all = @{ 'System.WorkItemType' = $Type; 'System.Title' = "$Type $Id" }
         foreach ($name in $Fields.Keys) { $all[$name] = $Fields[$name] }
         $body = @{ id = $Id; fields = $all }
+        if ($Format) { $body.multilineFieldsFormat = @{ 'System.Description' = $Format } }
         if ($Parent) {
             $body.relations = @(
                 @{ rel = 'System.LinkTypes.Related'; url = "http://board/_apis/wit/workItems/9999" }
@@ -35,8 +45,9 @@ BeforeAll {
         return @{ status = 200; body = $body }
     }
 
-    # Items: @{ <id> = @{ Type; Fields; Parent } }
-    function Set-Board([int[]]$Linked, [hashtable]$Items, [int]$PullRequest = 1300) {
+    # Items: @{ <id> = @{ Type; Fields; Parent; Format } }
+    # Decision: il testo della decisione che il repository delle decisioni restituisce in main; senza, nessuna decisione.
+    function Set-Board([int[]]$Linked, [hashtable]$Items, [int]$PullRequest = 1300, [string]$Decision = '') {
         $routes = @{
             "GET /$Project/_apis/git/pullrequests/$PullRequest" = @{ status = 200; body = @{ pullRequestId = $PullRequest; repository = @{ id = 'repo-guid'; name = $Repository } } }
             "GET /$Project/_apis/git/repositories/repo-guid/pullRequests/$PullRequest/workitems" = @{ status = 200; body = @{ value = @($Linked | ForEach-Object { @{ id = "$_" } }) } }
@@ -44,21 +55,24 @@ BeforeAll {
         foreach ($id in $Items.Keys) {
             $item = $Items[$id]
             $fields = if ($item.Fields) { $item.Fields } else { @{} }
-            $routes["GET /$Project/_apis/wit/workitems/$id"] = New-Item-Route $id $item.Type $fields ([int]$item.Parent)
+            $routes["GET /$Project/_apis/wit/workitems/$id"] = New-Item-Route $id $item.Type $fields ([int]$item.Parent) "$($item.Format)"
         }
+        if ($Decision) { $routes["GET /$Project/_apis/git/repositories/$DecisionsRepository/items"] = @{ status = 200; body = @{ content = $Decision } } }
         Set-AzureDevOpsRoutes $Stub $routes
     }
 
     function Requirement([string]$Criteria = '<pre>Funzionalità: una</pre>') { return @{ Type = 'Requirement'; Fields = @{ 'Microsoft.VSTS.Common.AcceptanceCriteria' = $Criteria } } }
     function Bug([string]$Steps = '<p>Si apre la pagina.</p>') { return @{ Type = 'Bug'; Fields = @{ 'Microsoft.VSTS.TCM.ReproSteps' = $Steps } } }
-    function Task([int]$Parent, [string]$Description = (New-Adr)) { return @{ Type = 'Task'; Parent = $Parent; Fields = @{ 'System.Description' = $Description } } }
+    function Task([int]$Parent, [string]$Description = (New-Adr), [string]$Format = 'markdown') { return @{ Type = 'Task'; Parent = $Parent; Format = $Format; Fields = @{ 'System.Description' = $Description } } }
 
-    function Set-SourcesEnvironment([string]$PullRequest = '1300', [string]$Mode = 'enforce') {
+    function Set-SourcesEnvironment([string]$PullRequest = '1300', [string]$Mode = 'enforce', [string]$Decisions = '') {
         $env:PULL_REQUEST_ID = $PullRequest
         $env:GATE_MODE = $Mode
         $env:SYSTEM_COLLECTIONURI = "$($Stub.Endpoint)/"
         $env:SYSTEM_TEAMPROJECT = $Project
         $env:SYSTEM_ACCESSTOKEN = 'token'
+        $env:DECISIONS_REPOSITORY = $Decisions
+        $env:DECISIONS_DIRECTORY = ''
     }
 
     function Invoke-Verification {
@@ -73,7 +87,101 @@ BeforeAll {
 
 AfterAll {
     Stop-AzureDevOpsStub $Stub
-    'PULL_REQUEST_ID', 'GATE_MODE', 'SYSTEM_COLLECTIONURI', 'SYSTEM_TEAMPROJECT', 'SYSTEM_ACCESSTOKEN', 'DOCUMENT_LANGUAGE' | ForEach-Object { Remove-Item "env:$_" -ErrorAction SilentlyContinue }
+    'PULL_REQUEST_ID', 'GATE_MODE', 'SYSTEM_COLLECTIONURI', 'SYSTEM_TEAMPROJECT', 'SYSTEM_ACCESSTOKEN', 'DOCUMENT_LANGUAGE', 'DECISIONS_REPOSITORY', 'DECISIONS_DIRECTORY' | ForEach-Object { Remove-Item "env:$_" -ErrorAction SilentlyContinue }
+}
+
+# Gli scenari del Bug 2415 «La documentazione apre Bug a posteriori e gira di notte: le verifiche vanno sulla PR» che
+# riguardano la verifica delle fonti della PR, con il testo dei criteri di accettazione: un It per ogni Allora e ogni E.
+# Gli scenari della registrazione sono in ../Adr/Register-Decisions.Tests.ps1.
+Describe 'Funzionalità: Le verifiche della documentazione stanno sulla PR' {
+    BeforeEach { Set-SourcesEnvironment }
+
+    Context 'Regola: La decisione di un Task si verifica con una sola funzione, sulla PR e nella registrazione' {
+
+        Context 'Scenario: Una PR con la decisione in HTML conforme al MADR passa' {
+            BeforeAll {
+                Set-SourcesEnvironment
+                Set-Board @(1600) @{ 1600 = (Task 1500 (New-HtmlAdr) 'html'); 1500 = (Requirement) }
+                $script:Result = Invoke-Verification
+            }
+
+            It 'Allora la verifica passa' {
+                $Result.ExitCode | Should -Be 0 -Because ($Result.Output -join "`n")
+                Get-Errors $Result | Should -BeNullOrEmpty
+            }
+        }
+
+        Context 'Scenario: Una PR con la decisione in Markdown conforme al MADR passa' {
+            BeforeAll {
+                Set-SourcesEnvironment
+                Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr)); 1500 = (Requirement) }
+                $script:Result = Invoke-Verification
+            }
+
+            It 'Allora la verifica passa' {
+                $Result.ExitCode | Should -Be 0 -Because ($Result.Output -join "`n")
+                Get-Errors $Result | Should -BeNullOrEmpty
+            }
+        }
+
+        Context 'Scenario: Una PR con la decisione senza una sezione obbligatoria è bloccata' {
+            BeforeAll {
+                Set-SourcesEnvironment
+                Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr @('Contesto e problema', 'Opzioni considerate', 'Esito della decisione'))); 1500 = (Requirement) }
+                $script:Result = Invoke-Verification
+            }
+
+            It 'Allora la verifica fallisce con «Task N: sezione mancante ''Fattori decisionali''»' {
+                $Result.ExitCode | Should -Be 1
+                Get-Errors $Result | Should -Be @("Task 1600: sezione mancante 'Fattori decisionali'")
+            }
+        }
+
+        Context 'Scenario: Una PR con le sezioni fuori ordine è bloccata' {
+            BeforeAll {
+                Set-SourcesEnvironment
+                Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr @('Contesto e problema', 'Opzioni considerate', 'Fattori decisionali', 'Esito della decisione'))); 1500 = (Requirement) }
+                $script:Result = Invoke-Verification
+            }
+
+            It 'Allora la verifica fallisce e nomina le sezioni fuori ordine' {
+                $Result.ExitCode | Should -Be 1
+                Get-Errors $Result | Should -Be @("Task 1600: sezioni fuori ordine: 'Opzioni considerate' prima di 'Fattori decisionali'")
+            }
+        }
+
+        Context 'Scenario: Una PR con il Task senza decisione è bloccata' {
+            BeforeAll {
+                Set-SourcesEnvironment
+                Set-Board @(1600) @{ 1600 = (Task 1500 '<div><br></div>' 'html'); 1500 = (Requirement) }
+                $script:Result = Invoke-Verification
+            }
+
+            It 'Allora la verifica fallisce con «Task N: decisione tecnica mancante»' {
+                $Result.ExitCode | Should -Be 1
+                Get-Errors $Result | Should -Be @('Task 1600: decisione tecnica mancante')
+            }
+        }
+
+        Context 'Scenario: Una PR con una sostituzione verso una decisione non accettata del corpus è bloccata' -ForEach @(
+            @{ Caso = 'assente dal corpus'; Decision = '' }
+            @{ Caso = 'non accettata'; Decision = "---`nstatus: superseded`nsuperseded-by: 0007-altra`n---`n`n# Regole di rete`n" }
+        ) {
+            BeforeAll {
+                Set-SourcesEnvironment -Decisions $DecisionsRepository
+                Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr -Extra "`nSostituisce [0003-regole-di-rete](0003-regole-di-rete.md).`n")); 1500 = (Requirement) } -Decision $Decision
+                $script:Result = Invoke-Verification
+                $script:Read = @(Get-AzureDevOpsRequests $Stub | Where-Object Path -EQ "/$Project/_apis/git/repositories/$DecisionsRepository/items")
+            }
+
+            It 'Allora la verifica fallisce e nomina la decisione sostituita (<Caso>)' {
+                $Result.ExitCode | Should -Be 1
+                Get-Errors $Result | Should -Be @("Task 1600: la decisione sostituita '0003-regole-di-rete' non e' una decisione accettata del corpus")
+                $Read.Count | Should -Be 1
+                [uri]::UnescapeDataString($Read[0].Query) | Should -Match 'path=/docs/decisions/0003-regole-di-rete\.md&versionDescriptor\.version=main&versionDescriptor\.versionType=branch&includeContent=true'
+            }
+        }
+    }
 }
 
 Describe 'Funzionalità: Fonti di una PR verificate prima dell''integrazione' {
@@ -97,12 +205,6 @@ Describe 'Funzionalità: Fonti di una PR verificate prima dell''integrazione' {
         It 'collegata a <collegamento> con <difetto>: la verifica fallisce nominando <elemento> e "<parte>"' -ForEach @(
             @{ collegamento = 'il solo Requirement 1500'; difetto = 'nessun Task collegato'; elemento = 'PR 1300'; parte = 'Task collegato'
                 Linked = @(1500); Items = { @{ 1500 = (Requirement) } } }
-            @{ collegamento = 'il Task 1600'; difetto = 'il Task 1600 senza la sezione richiesta'; elemento = 'Task 1600'; parte = 'Contesto e problema'
-                Linked = @(1600); Items = { @{ 1600 = (Task 1500 (New-Adr @('Opzioni considerate', 'Esito della decisione'))); 1500 = (Requirement) } } }
-            @{ collegamento = 'il Task 1600'; difetto = 'il Task 1600 senza la sezione richiesta'; elemento = 'Task 1600'; parte = 'Opzioni considerate'
-                Linked = @(1600); Items = { @{ 1600 = (Task 1500 (New-Adr @('Contesto e problema', 'Esito della decisione'))); 1500 = (Requirement) } } }
-            @{ collegamento = 'il Task 1600'; difetto = 'il Task 1600 senza la sezione richiesta'; elemento = 'Task 1600'; parte = 'Esito della decisione'
-                Linked = @(1600); Items = { @{ 1600 = (Task 1500 (New-Adr @('Contesto e problema', 'Opzioni considerate'))); 1500 = (Requirement) } } }
             @{ collegamento = 'il Task 1600 figlio di 1500'; difetto = 'il Requirement 1500 senza criteri'; elemento = 'Requirement 1500'; parte = 'criteri di accettazione'
                 Linked = @(1600); Items = { @{ 1600 = (Task 1500); 1500 = (Requirement '') } } }
             @{ collegamento = 'il Task 1600 figlio del Bug 1505'; difetto = 'il Bug 1505 senza passi'; elemento = 'Bug 1505'; parte = 'passi di riproduzione'
@@ -117,14 +219,25 @@ Describe 'Funzionalità: Fonti di una PR verificate prima dell''integrazione' {
             $result.ExitCode | Should -Be 1
             Get-Errors $result | Should -Contain "${elemento}: manca `"$parte`""
         }
+
+        It 'collegata al Task 1600 senza la sezione <sezione>: la verifica fallisce nominando la sezione' -ForEach @(
+            @{ sezione = 'Contesto e problema' }, @{ sezione = 'Fattori decisionali' }, @{ sezione = 'Opzioni considerate' }, @{ sezione = 'Esito della decisione' }
+        ) {
+            Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr @($MadrSections | Where-Object { $_ -ne $sezione }))); 1500 = (Requirement) }
+
+            $result = Invoke-Verification
+
+            $result.ExitCode | Should -Be 1
+            Get-Errors $result | Should -Be @("Task 1600: sezione mancante '$sezione'")
+        }
     }
 
     Context 'Scenario: fonti completate dopo il fallimento' {
         It 'la verifica ripetuta dopo l''aggiunta della sezione passa' {
-            Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr @('Contesto e problema', 'Esito della decisione'))); 1500 = (Requirement) }
+            Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr @('Contesto e problema', 'Fattori decisionali', 'Esito della decisione'))); 1500 = (Requirement) }
             $failed = Invoke-Verification
             $failed.ExitCode | Should -Be 1
-            Get-Errors $failed | Should -Contain 'Task 1600: manca "Opzioni considerate"'
+            Get-Errors $failed | Should -Contain "Task 1600: sezione mancante 'Opzioni considerate'"
 
             Set-Board @(1600) @{ 1600 = (Task 1500); 1500 = (Requirement) }
             $result = Invoke-Verification
@@ -147,9 +260,9 @@ Describe 'Test-PullRequestSources' {
         $result = Invoke-Verification
 
         $errors = Get-Errors $result
-        $errors | Should -Contain 'Task 1600: manca "Contesto e problema"'
-        $errors | Should -Contain 'Task 1600: manca "Opzioni considerate"'
-        $errors | Should -Contain 'Task 1601: manca "Esito della decisione"'
+        $errors | Should -Contain "Task 1600: sezione mancante 'Contesto e problema'"
+        $errors | Should -Contain "Task 1600: sezione mancante 'Opzioni considerate'"
+        $errors | Should -Contain 'Task 1601: decisione tecnica mancante'
         @(Get-AzureDevOpsRequests $Stub | Where-Object Path -EQ "/$Project/_apis/wit/workitems/1500").Count | Should -Be 1
     }
 
@@ -189,6 +302,33 @@ Describe 'Test-PullRequestSources' {
         $result.ExitCode | Should -Be 1
         Get-Errors $result | Should -Match 'fonti della PR 1300'
     }
+
+    It 'senza il repository delle decisioni passa una sostituzione senza leggerla, e il log lo dice' {
+        Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr -Extra "`nSostituisce 0042-inesistente.`n")); 1500 = (Requirement) }
+
+        $result = Invoke-Verification
+
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Contain 'Corpus delle decisioni non indicato (decisionsRepository): la sostituzione di una decisione non si verifica'
+        @(Get-AzureDevOpsRequests $Stub | Where-Object Path -Like '*/items') | Should -BeNullOrEmpty
+    }
+
+    It 'con il repository delle decisioni che non risponde fallisce nominando l''errore' {
+        Set-SourcesEnvironment -Decisions $DecisionsRepository
+        $routes = @{
+            "GET /$Project/_apis/git/pullrequests/1300" = @{ status = 200; body = @{ pullRequestId = 1300; repository = @{ id = 'repo-guid'; name = $Repository } } }
+            "GET /$Project/_apis/git/repositories/repo-guid/pullRequests/1300/workitems" = @{ status = 200; body = @{ value = @(@{ id = '1600' }) } }
+            "GET /$Project/_apis/wit/workitems/1600" = New-Item-Route 1600 'Task' @{ 'System.Description' = (New-Adr -Extra "`nSostituisce 0003-regole.`n") } 1500 'markdown'
+            "GET /$Project/_apis/wit/workitems/1500" = New-Item-Route 1500 'Requirement' @{ 'Microsoft.VSTS.Common.AcceptanceCriteria' = 'Scenario: uno' }
+            "GET /$Project/_apis/git/repositories/$DecisionsRepository/items" = @{ status = 500; body = @{ message = 'repository non disponibile' } }
+        }
+        Set-AzureDevOpsRoutes $Stub $routes
+
+        $result = Invoke-Verification
+
+        $result.ExitCode | Should -Be 1
+        Get-Errors $result | Should -Match 'fonti della PR 1300'
+    }
 }
 
 Describe 'Get-SourceIssues' {
@@ -197,13 +337,13 @@ Describe 'Get-SourceIssues' {
     It 'con le fonti complete non ha rilievi' {
         Set-Board @(1600, 1601) @{ 1600 = (Task 1500); 1601 = (Task 1504); 1500 = (Requirement); 1504 = (Bug) }
 
-        Get-SourceIssues (Get-SourcesSettings) | Should -BeNullOrEmpty
+        Get-SourceIssues (Get-SourcesSettings) 6>$null | Should -BeNullOrEmpty
     }
 
     It 'nomina il Bug senza passi, il requisito senza criteri e il Task senza padre' {
         Set-Board @(1600, 1601, 1602) @{ 1600 = (Task 1505); 1601 = (Task 1500); 1602 = (Task 0); 1505 = (Bug ''); 1500 = (Requirement '') }
 
-        Get-SourceIssues (Get-SourcesSettings) | Should -Be @(
+        Get-SourceIssues (Get-SourcesSettings) 6>$null | Should -Be @(
             'Bug 1505: manca "passi di riproduzione"'
             'Requirement 1500: manca "criteri di accettazione"'
             'Task 1602: manca "Requirement o Bug padre"'
@@ -213,45 +353,28 @@ Describe 'Get-SourceIssues' {
     It 'senza Task collegati nomina la PR' {
         Set-Board @() @{}
 
-        Get-SourceIssues (Get-SourcesSettings) | Should -Be @('PR 1300: manca "Task collegato"')
+        Get-SourceIssues (Get-SourcesSettings) 6>$null | Should -Be @('PR 1300: manca "Task collegato"')
     }
 
     It 'chiede la board con il token della build' {
         Set-Board @(1600) @{ 1600 = (Task 1500); 1500 = (Requirement) }
 
-        Get-SourceIssues (Get-SourcesSettings) | Out-Null
+        Get-SourceIssues (Get-SourcesSettings) 6>$null | Out-Null
 
         $requests = Get-AzureDevOpsRequests $Stub
         $requests.Path | Should -Contain "/$Project/_apis/git/repositories/repo-guid/pullRequests/1300/workitems"
         ($requests | Where-Object Path -EQ "/$Project/_apis/wit/workitems/1600").Query | Should -Match 'expand=relations'
     }
-}
 
-Describe 'Get-MissingAdrSections' {
-    It 'riconosce le sezioni in Markdown al secondo livello' {
-        Get-MissingAdrSections (New-Adr) | Should -BeNullOrEmpty
-    }
+    It 'una decisione accettata del corpus si sostituisce, letta nella cartella delle decisioni indicata' {
+        Set-SourcesEnvironment -Decisions $DecisionsRepository
+        $env:DECISIONS_DIRECTORY = 'adr/'
+        Set-Board @(1600) @{ 1600 = (Task 1500 (New-Adr -Extra "`nSostituisce 0003-regole-di-rete.`n")); 1500 = (Requirement) } -Decision "---`nstatus: accepted`n---`n`n# Regole di rete`n"
 
-    It 'non accetta una sezione a un livello diverso dal secondo' {
-        $adr = "# Scelta`n`n### Contesto e problema`n`n## Opzioni considerate`n`n## Esito della decisione`n"
+        Get-SourceIssues (Get-SourcesSettings) 6>$null | Should -BeNullOrEmpty
 
-        Get-MissingAdrSections $adr | Should -Be @('Contesto e problema')
-    }
-
-    It 'riconosce le sezioni in HTML, con spazi, tag ed entita'' dentro l''intestazione' {
-        $adr = '<h2>Contesto e problema </h2><p>x</p><h2 id="o"><b>Opzioni</b> considerate</h2><h2>Esito&nbsp;della decisione</h2>'
-
-        Get-MissingAdrSections $adr | Should -BeNullOrEmpty
-    }
-
-    It 'non scambia per sezione il nome citato nel testo' {
-        Get-MissingAdrSections '<p>Contesto e problema, Opzioni considerate, Esito della decisione</p>' | Should -HaveCount 3
-    }
-
-    It 'prende le sezioni dalla lingua del documento' {
-        $english = "## Context and Problem Statement`n`n## Considered Options`n`n## Decision Outcome`n"
-
-        Get-MissingAdrSections $english @('Context and Problem Statement', 'Considered Options', 'Decision Outcome') | Should -BeNullOrEmpty
+        $read = @(Get-AzureDevOpsRequests $Stub | Where-Object Path -Like '*/items')
+        [uri]::UnescapeDataString($read[0].Query) | Should -Match 'path=/adr/0003-regole-di-rete\.md&'
     }
 }
 
@@ -292,5 +415,14 @@ Describe 'Get-SourcesSettings' {
         $env:PULL_REQUEST_ID = 'abc'
 
         { Get-SourcesSettings } | Should -Throw '*build di una PR*'
+    }
+
+    It 'senza variabili il corpus non c''e'' e la cartella delle decisioni e'' quella di default' {
+        Set-SourcesEnvironment
+        $env:DECISIONS_REPOSITORY = '$(decisionsRepository)'
+
+        $settings = Get-SourcesSettings
+        $settings.DecisionsRepository | Should -Be ''
+        $settings.DecisionsDirectory | Should -Be 'docs/decisions'
     }
 }

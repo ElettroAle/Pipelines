@@ -19,7 +19,7 @@ Tests/
     ├── CI/Scripts/             # Livello 2: unit test PowerShell (Pester), stesso albero di V3/CI/Scripts
     │   ├── Common/             # MarkdownText.Tests.ps1
     │   │   └── Fixtures/Documentation/  # Documento valido e template arc42 italiano ufficiale, usati dai test della documentazione
-    │   ├── Adr/                # Test-AdrCorpus, Test-DecisionClasses, Repair-DecisionClasses
+    │   ├── Adr/                # Test-AdrCorpus, Test-DecisionClasses, Repair-DecisionClasses, TaskDecision
     │   ├── Arc42/              # Test-Arc42Document, Publish-Arc42Wiki, PlantUml
     │   ├── AzureBoards/        # Test-PullRequestSources, PullRequestSourcesTemplates, FailureReport (board con stato in Fixtures/BoardStub.ps1)
     │   │   └── Fixtures/       # Letture di un Word e di un PDF di Chrome: titoli numerati, indice, testo, link, immagini
@@ -31,7 +31,7 @@ Tests/
     │   ├── Documentation/      # Test-Documentation, Test-DocumentationStyle, Update-Documentation, DocumentSources
     │   ├── LanguageModel/      # LanguageModel, Foundry, Anthropic
     │   │   └── Fixtures/       # Endpoint finto di un fornitore, Azure CLI finta che segna se viene chiamata
-    │   ├── Reference/          # Publish-Reference, ReferenceLinks, ReferenceSources, ReferenceTemplates
+    │   ├── Reference/          # Publish-Reference, ReferenceLinks, ReferenceSources, ReferenceTemplates, Test-ReferenceDescriptions
     │   │   └── Fixtures/       # Moduli Terraform, specifiche OpenAPI e Taskfile finti, wiki locale
     │   ├── Release/            # GitCliff, Set-Versioning, Verify-SemVer, New-ReleaseNotes, Test-PublishedArtifact
     │   │   └── Fixtures/       # valid-commits.txt, invalid-commits.txt, usati da Verify-SemVer.Tests
@@ -178,6 +178,14 @@ risponde con le stesure registrate e conserva le richieste.
 | Il modello propone pattern e diagramma delle classi delle decisioni | Classe governata assente dal diagramma aggiunta, con il rilievo e il codice al modello, versione nuova con la sua voce, resto invariato, salvata sul ramo di avanzamento; classe del diagramma non governata tolta dal diagramma e dal flusso; istruzioni con le sole classi governate, la leggibilità alla larghezza della pagina e la divisione per aspetto; decisione in pari valutata una volta, senza una seconda chiamata finché non cambia; classe candidata che appartiene alla decisione aggiunta a `governs` e al registro; candidata che non appartiene, ricordata nel registro senza una seconda chiamata; stesura scartata rimandata con i motivi; stesura con una voce che copre un namespace intero rimandata, e voce proposta con il nome della classe convertita in pattern; decisione con voci che non sono pattern non mandata al modello, con un avviso; stesure esaurite con la decisione invariata e un avviso; modello non disponibile; ripresa dal ramo di avanzamento senza chiamare il modello; ripresa sopra una versione nuova di main, con la versione di main, il lavoro del modello e una versione nuova; lavoro del modello che non si applica sopra main, con la decisione di main e le classi aggiunte di nuovo candidate; decisioni in pari e già valutate senza chiamate |
 | `Repair-DecisionClasses.ps1` | Stesura applicata (voci di `governs` convertite in pattern, struttura, versione e voce), flusso riscritto anche senza struttura, nome di una classe convertito in pattern, voce in fondo alle versioni esistenti, stesura vuota; registro delle candidate e candidate dei namespace governati; impronta del testo indipendente dalla fine riga e registro delle decisioni valutate; voci di versione comuni, lavoro del modello applicato sopra main senza la struttura che main ha cambiato e senza le voci per classi gia' governate, nessuna ripresa senza lavoro del modello o senza il testo di partenza; ripresa sopra main nel processo dei test |
 
+#### `TaskDecision.Tests.ps1`
+
+pandoc si scarica alla prima esecuzione, come per la conversione delle pagine della wiki.
+
+| Suite | Scenario testato |
+|---|---|
+| `TaskDecision.ps1` | Decisione in Markdown com'e', HTML convertito in Markdown, HTML senza testo come decisione mancante; intestazioni di secondo livello fuori dai blocchi di codice e senza enfasi; titolo dal primo h1 o dal Task; sezione mancante e sezioni fuori ordine; decisione sostituita letta dalla riga con l'etichetta della lingua, verificata solo con il lettore del corpus e respinta se non accettata; stato dal frontmatter |
+
 #### `DotNet10Code.Tests.ps1`
 
 | Suite | Scenario testato |
@@ -302,7 +310,7 @@ Il modello è sostituito da un endpoint locale che risponde come Azure OpenAI, o
 | Giudizio delle decisioni | Regola delle decisioni violata (decisione e regola nominate); regola delle sezioni non applicata a una decisione; decisione respinta non giudicata; correzione di una decisione accettata alla versione portata dalla PR, senza versione nuova; titolo di una decisione nuova corretto con la riga dell'indice, che conta come giudicata |
 | Titoli e correzioni verificate | Titolo di secondo livello di una sezione corretto con il rimando alla sua ancora; paragrafo aggiunto che non toglie la violazione annullato, con il motivo nel rilievo |
 | Configurazione e modalità | Guida indicata dal parametro, guida mancante, endpoint assente, `warn`, `off` |
-| Giudizio dello stile nella run del documento | Con `STYLE_BASE_BRANCH` solo i file che differiscono dal ramo di base; correzioni nel checkout senza commit né rami di PR, solo il ramo dei giudizi per impronta (`STYLE_JUDGEMENTS_BRANCH`, default `style-judgements`), unico per tutti i rami; un file giudicato senza correzioni salvato una volta; push respinto come avviso contato nel riepilogo; ripresa senza modello dopo una run fallita, nella run di un altro ramo con lo stesso testo e dal ramo di destinazione; due run che scrivono insieme sul ramo dei giudizi senza perdere voci; correzioni che rompono i controlli oggettivi scartate e riportate come rilievo; rilievi residui nel file dei rilievi senza far fallire il passo; regole lasciate senza voce da una seconda risposta parziale come rilievo residuo, senza impronta nella cache; nessuna voce dopo la richiesta delle regole mancanti come giudizio senza violazioni; senza ramo di base il passo della PR non cambia |
+| Giudizio dello stile nella run del documento | Con `STYLE_BASE_BRANCH` solo i file che differiscono dal ramo di base; correzioni nel checkout senza commit né rami di PR, solo il ramo dei giudizi (`STYLE_JUDGEMENTS_BRANCH`, default `style-judgements`), unico per tutti i rami, con una sola voce per file e ramo di destinazione e le voci per impronta precedenti cancellate; giudizio della bozza ripreso dalla run di main dopo la promozione; un file giudicato senza correzioni salvato una volta; push respinto come avviso contato nel riepilogo; ripresa senza modello dopo una run fallita, nella run di un altro ramo con lo stesso testo e dal ramo di destinazione; due run che scrivono insieme sul ramo dei giudizi senza perdere voci; correzioni che rompono i controlli oggettivi scartate e riportate come rilievo; rilievi residui nel file dei rilievi senza far fallire il passo; regole lasciate senza voce da una seconda risposta parziale come rilievo residuo, senza impronta nella cache; nessuna voce dopo la richiesta delle regole mancanti come giudizio senza violazioni; senza ramo di base il passo della PR non cambia |
 | Modello linguistico delle pipeline di documentazione | Con il fornitore `anthropic` il giudizio chiede la risposta a `claude-sonnet-5-5` su `/v1/messages` con la chiave Anthropic, senza token Entra ID né Azure CLI; con `foundry` al deployment dichiarato sulle chat completions; senza `ANTHROPIC_API_KEY` il passo fallisce nominando la chiave |
 
 #### `LanguageModel.Tests.ps1`, `Foundry.Tests.ps1`, `Anthropic.Tests.ps1`, `LanguageModelTemplates.Tests.ps1`
@@ -322,7 +330,7 @@ degli entry point `quality-arc42` e `quality-docs`.
 | Anthropic | `/v1/messages` con `x-api-key` e `anthropic-version`, `max_tokens` predefinito e dichiarato, system e unico messaggio dell'utente, schema invariato in `output_config.format`, `effort` solo se dichiarato, nessun campionamento, seme, `thinking` o risposta precompilata; testo letto dopo i blocchi di ragionamento, token usati, `refusal` e `max_tokens` come errori, risposta senza testo; 429 con `retry-after`, 529, 5xx, tentativi esauriti, 400 non ripetuto con il messaggio dell'API; chiave o modello mancanti |
 | Scelta del fornitore nei template | `documentation-style`, `c4-describe`, `flows-verify`, `adr-classes-verify`: `foundry` di default, `AzureCLI@2` sulla service connection con Foundry, `PowerShell@2` senza Azure CLI con Anthropic e chiave mappata in `ANTHROPIC_API_KEY` da `$(anthropicApiKey)`, fornitore passato allo script, stesse variabili nelle due varianti; `styleProvider` e `styleAnthropicApiKey` negli entry point; riparazione dei diagrammi e proposta delle classi con Anthropic senza endpoint |
 
-#### `Publish-Reference.Tests.ps1`, `ReferenceLinks.Tests.ps1`, `ReferenceSources.Tests.ps1`, `ReferenceTemplates.Tests.ps1`
+#### `Publish-Reference.Tests.ps1`, `ReferenceLinks.Tests.ps1`, `ReferenceSources.Tests.ps1`, `ReferenceTemplates.Tests.ps1`, `Test-ReferenceDescriptions.Tests.ps1`
 
 Le sorgenti sono i moduli Terraform, le specifiche OpenAPI e il Taskfile finti di `Fixtures/ReferenceFixture.ps1`;
 la wiki e' un repository git locale con un origin bare; la board e' l'endpoint locale di Azure DevOps di
@@ -336,7 +344,8 @@ la wiki e' un repository git locale con un origin bare; la board e' l'endpoint l
 | Bug delle voci senza descrizione | Bug aperto riscritto, ricerca per tipo senza i work item chiusi, descrizione per un tipo diverso da Bug, repository in regola che non tocca la board |
 | `ReferenceLinks.ps1` | Prima menzione, nome piu' lungo, parole intere, titoli, blocchi di codice, link, immagini e tag lasciati, codice in linea esatto, idempotenza, indice |
 | `ReferenceSources.ps1` | Taskfile con include piatti e con spazio dei nomi, task interni, descrizioni, parametri; endpoint ordinati, riferimenti risolti; moduli letti con terraform-docs, senza fonti dati; errori di lettura |
-| Template | Script di `dotnet-openapi-publish.yaml` che raccoglie le specifiche e fallisce su una assente; `openApiDocuments` in `GitFlow/publish-dotNet.yaml`; variabili di `reference-publish.yaml` uguali a quelle lette dallo script; `referenceRoot` nella pubblicazione arc42 |
+| Template | Script di `dotnet-openapi-publish.yaml` che raccoglie le specifiche e fallisce su una assente; `openApiDocuments` in `GitFlow/publish-dotNet.yaml`; variabili di `reference-publish.yaml` uguali a quelle lette dallo script; variabili di `reference-verify.yaml` uguali a quelle lette dallo script, checkout di `quality-reference.yaml` e parametri inoltrati; `referenceRoot` nella pubblicazione arc42 |
+| Descrizioni della reference sulla PR | Variabile di un modulo e task del Taskfile senza descrizione che fanno fallire la PR nominando sorgente e voce, output compresi e task interni ignorati; voci tutte descritte; una sola sorgente indicata; nessuna sorgente; sorgente illeggibile; etichette della lingua; modalita' `warn` e `off` |
 
 #### `PullRequestSourcesTemplates.Tests.ps1`
 
@@ -347,6 +356,7 @@ funzioni di espressione di Azure Pipelines che usano (`and`, `not`, `eq`, `ne`, 
 | Suite | Scenario testato |
 |---|---|
 | Gate sulle fonti della PR nel modulo di quality GitFlow | `ValidatePRSources` gira sulla PR verso `dev` in `enforce` (`refs/heads/dev` e `dev`), non verso `main` o `staging`, non in una run che non e' una PR, non in `off`; piu' rami scelti dal consumer; default `off` su `dev` nel modulo e nei due entry point, che inoltrano i parametri; job condiviso con checkout del repo dei template e step delle fonti, riusato dalla pipeline agnostica |
+| Corpus delle decisioni | `decisionsRepository` e `decisionsDirectory` dichiarati con il loro default e inoltrati da `Agnostic/quality-sources.yaml`, `GitFlow/Modules/quality.yaml`, `GitFlow/quality-dotNet.yaml`, `GitFlow/quality-angular.yaml` e `Common/Jobs/quality-sources.yaml`; lo step li passa allo script come `DECISIONS_REPOSITORY` e `DECISIONS_DIRECTORY` |
 | BuildAndTest dopo i gate della PR | Dipende da `ValidatePRTitle` e `ValidatePRSources`; parte con ogni combinazione di `Succeeded`, `SucceededWithIssues`, `Skipped`, non parte se uno dei due fallisce |
 
 #### `DocumentSources.Tests.ps1`

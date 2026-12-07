@@ -168,20 +168,40 @@ function Save-DocumentedChange($Settings, $Change, [string]$Status, [string[]]$D
     [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $record -Depth 3) + "`n")
 }
 
-# Il ramo delle stesure tiene il lavoro pagato per ogni cambiamento, sotto la sua impronta, per le run di tutti i
-# rami: una run fallita dopo l'aggiornamento non ha aperto la PR, e la successiva lo riprende da li'.
+# Il ramo delle stesure tiene il lavoro pagato dell'ultimo cambiamento di ogni ramo di destinazione, sotto il nome del
+# ramo: una run fallita dopo l'aggiornamento non ha aperto la PR, e la successiva lo riprende da li', anche verso un
+# altro ramo, cercando l'impronta fra le voci di tutti i rami.
+$StoredRecord = 'record.json'
+# Le voci salvate sotto l'impronta del cambiamento, prima della voce per ramo, si tolgono al primo salvataggio.
+$LegacyStoredEntry = '^[0-9a-f]{64}/'
+
+function Read-StoredRecord([string]$Reference, [string]$Path) {
+    try { return Read-SideStoreJson $Reference $Path }
+    catch { return $null }
+}
+
+function Get-StoredEntries([string]$Reference, [string]$Preferred) {
+    $folders = @(Get-SideStorePaths $Reference | Where-Object { $_.EndsWith("/$StoredRecord") } | ForEach-Object { $_.Substring(0, $_.Length - $StoredRecord.Length - 1) })
+    return @($folders | Where-Object { $_ -eq $Preferred }) + @($folders | Where-Object { $_ -ne $Preferred })
+}
+
 function Read-StoredChange($Settings, $Change) {
     $reference = Update-SideStore $Settings.ChangesBranch
-    $record = Read-SideStoreJson $reference "$($Change.Fingerprint)/record.json"
-    if (-not $record) { return $null }
-    return @{ Reference = "${reference}:$($Change.Fingerprint)"; Source = "dal ramo $($Settings.ChangesBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
+    foreach ($folder in Get-StoredEntries $reference $Settings.TargetBranch) {
+        $record = Read-StoredRecord $reference "$folder/$StoredRecord"
+        if (-not $record -or "$($record.change)" -ne $Change.Fingerprint) { continue }
+        return @{ Reference = "${reference}:$folder"; Source = "dal ramo $($Settings.ChangesBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
+    }
+    return $null
 }
 
 function Save-StoredChange($Settings, $Change, [string]$Status, [string[]]$Documents) {
+    $folder = $Settings.TargetBranch
     $record = [ordered]@{ change = $Change.Fingerprint; status = $Status; documents = @($Documents) }
-    $files = [ordered]@{ "$($Change.Fingerprint)/record.json" = (ConvertTo-Json -InputObject $record -Depth 3) + "`n" }
-    foreach ($document in $Documents) { $files["$($Change.Fingerprint)/$document"] = Get-Item -LiteralPath (Get-FullPath $document) }
-    try { Save-SideStoreFiles $Settings.ChangesBranch $files @("docs: record the documentation of change $($Change.Fingerprint)", $SkipCi) }
+    $files = [ordered]@{ "$folder/$StoredRecord" = (ConvertTo-Json -InputObject $record -Depth 3) + "`n" }
+    foreach ($document in $Documents) { $files["$folder/$document"] = Get-Item -LiteralPath (Get-FullPath $document) }
+    $removed = @("^$([regex]::Escape($folder))/", $LegacyStoredEntry)
+    try { Save-SideStoreFiles $Settings.ChangesBranch $files @("docs: record the documentation of change $($Change.Fingerprint) for $folder", $SkipCi) $removed }
     catch {
         $script:UnsavedChange = "stesura non salvata sul ramo $($Settings.ChangesBranch): $($_.Exception.Message)"
         Write-Host "##vso[task.logissue type=warning]$script:UnsavedChange"

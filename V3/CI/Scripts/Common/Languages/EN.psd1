@@ -143,6 +143,14 @@
     ResourceGroupTable = @{ Group = 'Resource group'; Content = 'Content'; Module = 'Module' }
     TextLanguage   = 'English'
     AdrSections    = @('Context and Problem Statement', 'Considered Options', 'Decision Outcome')
+    AdrTaskSections = @('Context and Problem Statement', 'Decision Drivers', 'Considered Options', 'Decision Outcome')
+    TaskDecision   = @{
+        Missing = 'missing technical decision'
+        MissingSection = 'missing section ''{0}'''
+        SectionOrder = 'sections out of order: ''{0}'' before ''{1}'''
+        Superseded = 'the superseded decision ''{0}'' is not an accepted decision of the corpus'
+        SupersessionUnchecked = 'Decision corpus not set (decisionsRepository): the supersession of a decision is not verified'
+    }
     StyleRuleParts = @{ Common = 'Rules'; Sections = 'Section rules'; Decisions = 'Decision rules' }
     AdrVersionsSection = 'Versions'
     AdrSupersedesLabel = 'Supersedes'
@@ -169,6 +177,7 @@
         Required = 'required'
         MissingVariable = 'the variable `{0}` of the module `{1}`'; MissingOutput = 'the output `{0}` of the module `{1}`'
         MissingEndpoint = 'the endpoint `{0}` of the API `{1}`'; MissingTask = 'the task `{0}`'
+        MissingDescription = '{0}: {1} without description'
         BugTitle = 'Reference of {0}: entries without description'
         BugText = 'The reference generated from the code of {0} has entries without description. They are described in the code: the Bug is updated at every generation until the list is empty.'
     }

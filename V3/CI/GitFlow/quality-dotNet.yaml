@@ -95,6 +95,14 @@ parameters:
     type: string
     default: 'dev'
 
+  - name: decisionsRepository
+    type: string
+    default: ''
+
+  - name: decisionsDirectory
+    type: string
+    default: 'docs/decisions'
+
   - name: pool
     type: object
     default:
@@ -124,6 +132,8 @@ stages:
       titleGateBranches: ${{ parameters.titleGateBranches }}
       sourcesGateMode: ${{ parameters.sourcesGateMode }}
       sourcesGateBranches: ${{ parameters.sourcesGateBranches }}
+      decisionsRepository: ${{ parameters.decisionsRepository }}
+      decisionsDirectory: ${{ parameters.decisionsDirectory }}
       checkoutPipelineTemplates: ${{ ne(parameters.scenarioCoverage, 'off') }}
       buildAndTestSteps:
         # SonarCloud Prepare invoca dotnet direttamente: su un agent senza SDK di sistema
