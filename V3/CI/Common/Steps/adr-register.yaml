@@ -5,19 +5,26 @@
 # Nella run del documento, l'ADR di ogni Task arrivato nel ramo di integrazione dei repository sorgente entra nel
 # corpus delle decisioni del checkout, accettato, senza modifiche al testo (V3/CI/Scripts/Adr/Register-Decisions.ps1).
 # Il passo non apre PR ne' rami: la PR della run, aperta dal consumer con azureRepos-pull-request.yaml dopo l'ultimo
-# passo, porta il corpus e il punto di partenza. Le integrazioni sono le PR completate nel ramo di integrazione dei
-# repository sorgente dal punto di partenza registrato in baselineFile del ramo baseBranch del documento; per una
-# sorgente "Repo:ramo" sono promozioni, e i Task vengono dalle PR verso quel ramo che la promozione contiene. Con un
-# targetBranch diverso da baseBranch la run e' la bozza: riparte dal ramo di base e registra di nuovo, uguali, le
-# decisioni dei Task arrivati nel suo ramo e non ancora nel ramo di base. L'ADR del Task e' la sua descrizione, in
-# Markdown o in HTML; una riga che comincia con l'etichetta della sostituzione nella lingua del documento (es. "Sostituisce") e
-# nomina una decisione la sostituisce. Esiti:
+# passo, porta il corpus, il punto di partenza e il file di attesa. Le integrazioni sono le PR completate nel ramo di
+# integrazione dei repository sorgente dal punto di partenza registrato in baselineFile del ramo baseBranch del
+# documento; per una sorgente "Repo:ramo" sono promozioni, e i Task vengono dalle PR verso quel ramo che la promozione
+# contiene e che partono da un ramo di lavoro: una PR dal ramo main, dal ramo di integrazione, dal ramo di sviluppo o
+# dal ramo sorgente della promozione e' un back-merge e non porta Task. Con un targetBranch diverso da baseBranch la
+# run e' la bozza: riparte dal ramo di base, con il suo punto di partenza e il suo file di attesa, riprova i Task in
+# attesa nel ramo di base e registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non ancora nel
+# ramo di base; il file di attesa della bozza non si rilegge, come il suo punto di partenza. L'ADR del Task e' la sua
+# descrizione, in Markdown o in HTML; una riga che comincia con l'etichetta della sostituzione nella lingua del
+# documento (es. "Sostituisce") e nomina una decisione la sostituisce. Esiti:
 #   - decisioni registrate: le decisioni e il punto di partenza nuovo restano nel checkout;
-#   - Task senza ADR o decisione respinta dalla verifica della PR (TaskDecision.ps1) o del corpus: il passo fallisce
-#     nominando il Task, la PR e i motivi, il punto di partenza non si sposta e la PR della run non si apre; la run
-#     successiva rilegge le stesse integrazioni, e la decisione corretta nel Task entra;
+#   - Task senza ADR o decisione respinta dalla verifica della PR (TaskDecision.ps1) o del corpus: il Task, con la sua
+#     integrazione e i motivi, resta in pendingFile, il passo lo segnala con un avviso e riesce, le altre decisioni si
+#     registrano e il punto di partenza avanza; la run successiva riprova i Task in attesa prima delle integrazioni
+#     nuove, quelli registrati escono dal file e il file rimasto vuoto si cancella. La run fallisce dopo la PR del
+#     documento, con adr-pending-verify.yaml;
 #   - nessun Task: il checkout non cambia;
 #   - passo fallito per un altro errore: nulla cambia, la run successiva riprende dallo stesso punto di partenza.
+# La descrizione della PR (decision-registration.md nella cartella temporanea dell'agente) nomina le decisioni
+# registrate e i Task in attesa.
 # Il passo non scrive sulla board. Senza punto di partenza il passo lo registra senza registrare decisioni. Il
 # checkout deve partire da baseBranch. L'identita' della build deve leggere il repository del documento, i
 # repository sorgente e i work item. Dopo la promozione della bozza (documentation-promote.yaml) il passo non gira.
@@ -31,6 +38,8 @@
 #                        "Repo:ramo" se vanno nel ramo di sviluppo e arrivano con una promozione [REQUIRED]
 #   decisionsDirectory → cartella degli ADR (default: docs/decisions)
 #   baselineFile       → file con l'istante dell'ultima registrazione (default: .decisions-baseline)
+#   pendingFile        → file dei Task in attesa di una decisione valida, accanto al punto di partenza
+#                        (default: .decisions-pending)
 #   language           → lingua del documento, per le sezioni e l'etichetta della sostituzione (default: IT)
 #   baseBranch         → ramo del documento ufficiale, da cui parte il checkout (default: main)
 #   targetBranch       → ramo del documento della PR della run: baseBranch o un ramo di bozza (default: main)
@@ -50,6 +59,10 @@ parameters:
   - name: baselineFile
     type: string
     default: '.decisions-baseline'
+
+  - name: pendingFile
+    type: string
+    default: '.decisions-pending'
 
   - name: language
     type: string
@@ -85,6 +98,7 @@ steps:
       ADR_REGISTER_SOURCES: ${{ join(';', parameters.sources) }}
       DECISIONS_DIRECTORY: ${{ parameters.decisionsDirectory }}
       ADR_REGISTER_BASELINE: ${{ parameters.baselineFile }}
+      ADR_REGISTER_PENDING: ${{ parameters.pendingFile }}
       ADR_REGISTER_DESCRIPTION_FILE: '$(Agent.TempDirectory)/decision-registration.md'
       DOCUMENT_LANGUAGE: ${{ parameters.language }}
       BASE_BRANCH: ${{ parameters.baseBranch }}
