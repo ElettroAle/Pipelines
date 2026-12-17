@@ -799,7 +799,7 @@ Describe 'Funzionalità: Solo il lavoro dei rami di lavoro, e una decisione resp
             $pending = '[{"task":1690,"repository":"Negozio.Infra","branch":"main","pullRequest":1390,"promotion":null,"closed":"2026-02-01T10:00:00Z","reasons":["decisione tecnica mancante"]}]'
             New-PendingRepository @{ '.decisions-pending' = "$pending`n" }
             Set-Board @() @{ 1690 = @{ Description = New-TaskAdr 'Ripresa dalla bozza' } } | Out-Null
-            Remove-Item (Join-Path $script:Repository.Work '.decisions-pending')
+            Remove-Item (Join-Path $script:Repository.Work '.decisions-pending') -Force
             $env:TARGET_BRANCH = 'staging'
             $env:SOURCE_BRANCH = 'main'
             try { $script:Outcome = Invoke-Registration }
@@ -839,7 +839,7 @@ Describe 'Funzionalità: Solo il lavoro dei rami di lavoro, e una decisione resp
             (Invoke-PendingVerification).ExitCode | Should -Be 0
             [IO.File]::WriteAllText((Join-Path $script:Repository.Work '.decisions-pending'), "[]`n")
             (Invoke-PendingVerification).ExitCode | Should -Be 0
-            Remove-Item (Join-Path $script:Repository.Work '.decisions-pending')
+            Remove-Item (Join-Path $script:Repository.Work '.decisions-pending') -Force
             (Invoke-PendingVerification).ExitCode | Should -Be 0
             $other = Join-Path $script:Repository.Work 'registri/attese.json'
             New-Item -ItemType Directory -Force (Split-Path $other) | Out-Null
