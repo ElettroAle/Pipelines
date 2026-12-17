@@ -121,11 +121,12 @@ function Get-AzureDevOpsBoard($Stub) {
 }
 
 # Le voci di una board e dei suoi repository sorgente, descritti per integrazione:
-#   Integrations: @{ Repository; Id; Closed; Target; DevelopmentBranch; Merged = @(@{ Id; WorkItems; Target; Closed }) }
-#     senza DevelopmentBranch la PR va nel ramo Target (main di default) e porta i suoi WorkItems
+#   Integrations: @{ Repository; Id; Closed; Target; Source; DevelopmentBranch; Merged = @(@{ Id; WorkItems; Target; Source; Closed }) }
+#     senza DevelopmentBranch la PR va nel ramo Target (main di default) e porta i suoi WorkItems; Source e' il ramo
+#     sorgente, di default il ramo di sviluppo per una promozione e un ramo di lavoro per le altre PR
 #   WorkItems: @{ <id> = @{ Type; Title; Description; Format; PullRequests } }, PullRequests le PR collegate al Task:
 #     il numero di una PR delle integrazioni o di PullRequests, oppure @{ Id; Repository } per una PR di un altro repository
-#   PullRequests: le PR lette per numero oltre a quelle delle integrazioni, @{ Id; Repository; Target; Closed; Status }
+#   PullRequests: le PR lette per numero oltre a quelle delle integrazioni, @{ Id; Repository; Target; Source; Closed; Status }
 #   Repositories: i repository sorgente senza integrazioni, con l'elenco delle PR vuoto
 #   OpenWorkItems: i work item dei rifiuti gia' sulla board, @{ Id; Title; Tags; State } oppure il solo id
 function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hashtable]$WorkItems, [string[]]$Repositories = @(), [int]$NextWorkItem = 9001, [object[]]$OpenWorkItems = @(), [object[]]$PullRequests = @()) {
@@ -134,11 +135,11 @@ function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hasht
     foreach ($group in ($Integrations | Group-Object { $_.Repository })) {
         $repository = $group.Name
         $routes["GET /$Project/_apis/git/repositories/$repository/pullrequests"] = @{ status = 200; body = @{ value = @($group.Group | ForEach-Object {
-                        @{ pullRequestId = $_.Id; closedDate = $_.Closed; status = 'completed'; targetRefName = "refs/heads/$(Get-IntegrationTarget $_)"; repository = @{ name = $repository } }
+                        @{ pullRequestId = $_.Id; closedDate = $_.Closed; status = 'completed'; sourceRefName = "refs/heads/$(Get-IntegrationSource $_)"; targetRefName = "refs/heads/$(Get-IntegrationTarget $_)"; repository = @{ name = $repository } }
                     }) }
         }
         foreach ($integration in $group.Group) {
-            $routes["GET /$Project/_apis/git/pullrequests/$($integration.Id)"] = @{ status = 200; body = @{ pullRequestId = $integration.Id; status = 'completed'; closedDate = $integration.Closed; targetRefName = "refs/heads/$(Get-IntegrationTarget $integration)"; repository = @{ name = $repository } } }
+            $routes["GET /$Project/_apis/git/pullrequests/$($integration.Id)"] = @{ status = 200; body = @{ pullRequestId = $integration.Id; status = 'completed'; closedDate = $integration.Closed; sourceRefName = "refs/heads/$(Get-IntegrationSource $integration)"; targetRefName = "refs/heads/$(Get-IntegrationTarget $integration)"; repository = @{ name = $repository } } }
             if (-not $integration.DevelopmentBranch) {
                 $routes["GET /$Project/_apis/git/repositories/$repository/pullRequests/$($integration.Id)/workitems"] = @{ status = 200; body = @{ value = @($integration.WorkItems | ForEach-Object { @{ id = "$_" } }) } }
                 continue
@@ -151,14 +152,14 @@ function New-AzureDevOpsRoutes([string]$Project, [object[]]$Integrations, [hasht
             foreach ($merged in $integration.Merged) {
                 $target = if ($merged.Target) { $merged.Target } else { $integration.DevelopmentBranch }
                 $closed = if ($merged.Closed) { $merged.Closed } else { ([DateTimeOffset]$integration.Closed).AddDays(-1).ToString('o') }
-                $routes["GET /$Project/_apis/git/pullrequests/$($merged.Id)"] = @{ status = 200; body = @{ pullRequestId = $merged.Id; status = 'completed'; closedDate = $closed; targetRefName = "refs/heads/$target"; repository = @{ name = $repository } } }
+                $routes["GET /$Project/_apis/git/pullrequests/$($merged.Id)"] = @{ status = 200; body = @{ pullRequestId = $merged.Id; status = 'completed'; closedDate = $closed; sourceRefName = "refs/heads/$(Get-IntegrationSource $merged)"; targetRefName = "refs/heads/$target"; repository = @{ name = $repository } } }
                 $routes["GET /$Project/_apis/git/repositories/$repository/pullRequests/$($merged.Id)/workitems"] = @{ status = 200; body = @{ value = @($merged.WorkItems | ForEach-Object { @{ id = "$_" } }) } }
             }
         }
     }
     foreach ($pullRequest in $PullRequests) {
         $status = if ($pullRequest.Status) { $pullRequest.Status } else { 'completed' }
-        $routes["GET /$Project/_apis/git/pullrequests/$($pullRequest.Id)"] = @{ status = 200; body = @{ pullRequestId = $pullRequest.Id; status = $status; closedDate = $pullRequest.Closed; targetRefName = "refs/heads/$($pullRequest.Target)"; repository = @{ name = $pullRequest.Repository } } }
+        $routes["GET /$Project/_apis/git/pullrequests/$($pullRequest.Id)"] = @{ status = 200; body = @{ pullRequestId = $pullRequest.Id; status = $status; closedDate = $pullRequest.Closed; sourceRefName = "refs/heads/$(Get-IntegrationSource $pullRequest)"; targetRefName = "refs/heads/$($pullRequest.Target)"; repository = @{ name = $pullRequest.Repository } } }
     }
     $repositoryOf = @{}
     foreach ($integration in $Integrations) {
@@ -200,4 +201,10 @@ function Get-RepositoryId([string]$Name) {
 function Get-IntegrationTarget($Integration) {
     if ($Integration.Target) { return $Integration.Target }
     return 'main'
+}
+
+function Get-IntegrationSource($PullRequest) {
+    if ($PullRequest.Source) { return $PullRequest.Source }
+    if ($PullRequest.DevelopmentBranch) { return $PullRequest.DevelopmentBranch }
+    return "feature/$($PullRequest.Id)"
 }

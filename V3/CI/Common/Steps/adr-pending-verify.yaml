@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ── CI Step: Verifica dei Task in attesa ─────────────────────────────────────
+#
+# Nella run del documento, dopo la PR del documento, legge pendingFile nel checkout, scritto dalla registrazione delle
+# decisioni (adr-register.yaml) con i Task la cui decisione non e' entrata nel corpus
+# (V3/CI/Scripts/Adr/Test-PendingDecisions.ps1). Per ogni Task in attesa emette un errore con il Task, l'integrazione
+# che lo ha portato e i motivi, e il passo fallisce: il documento e' gia' uscito con le decisioni valide, la run
+# fallisce comunque e l'errore fa partire l'avviso. Senza pendingFile, o con il file vuoto, il passo riesce. Dopo la
+# promozione della bozza (documentation-promote.yaml) il file e' quello della bozza, e il passo lo verifica allo stesso
+# modo. Il passo non scrive sulla board e non chiama nessun modello.
+#
+# Riusato da:
+#   il consumer, nella run del documento, dopo azureRepos-pull-request.yaml
+#
+# Parametri
+# ─────────
+#   pendingFile        → file dei Task in attesa, lo stesso di adr-register.yaml (default: .decisions-pending)
+#   templatesDirectory → checkout del repo dei template (default: $(Pipeline.Workspace)/pipeline-templates)
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: pendingFile
+    type: string
+    default: '.decisions-pending'
+
+  - name: templatesDirectory
+    type: string
+    default: '$(Pipeline.Workspace)/pipeline-templates'
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+steps:
+  - task: PowerShell@2
+    displayName: 'Decisions pending in the document'
+    inputs:
+      filePath: '${{ parameters.templatesDirectory }}/V3/CI/Scripts/Adr/Test-PendingDecisions.ps1'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      pwsh: true
+    env:
+      ADR_REGISTER_PENDING: ${{ parameters.pendingFile }}

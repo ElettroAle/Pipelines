@@ -3,14 +3,15 @@
 # Registrazione delle decisioni dei Task arrivati nel ramo principale dei repository sorgente
 # (Register-Decisions.ps1). Le integrazioni sono le PR completate nel ramo principale fra il punto di
 # partenza registrato nel ramo di base del documento e l'istante del server all'avvio: per un repository
-# con un ramo di sviluppo sono promozioni, e i Task vengono dalle PR di sviluppo che contengono. L'ADR del
-# Task, in HTML o in Markdown, si verifica con la regola della PR (TaskDecision.ps1) ed entra nel corpus del checkout
-# in Markdown, con il titolo del Task se non ne ha uno, accettato, con data, Task e PR nel frontmatter: il passo non
-# apre PR, la PR della run porta il corpus. Ogni Task da' una sola decisione. Una bozza riparte dal ramo di base, e
-# registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non ancora nel ramo di base. Una decisione
-# che quella regola o la verifica del corpus respingono fa fallire il passo con il Task e i motivi: il punto di
-# partenza non si sposta e la run successiva rilegge le stesse integrazioni. Il ramo di integrazione dei repository
-# sorgente e' SOURCE_BRANCH, di default il ramo di destinazione: un repository che non ha quel ramo si legge su main.
+# con un ramo di sviluppo sono promozioni, e i Task vengono dalle PR di sviluppo da un ramo di lavoro che contengono.
+# L'ADR del Task, in HTML o in Markdown, si verifica con la regola della PR (TaskDecision.ps1) ed entra nel corpus del
+# checkout in Markdown, con il titolo del Task se non ne ha uno, accettato, con data, Task e PR nel frontmatter: il
+# passo non apre PR, la PR della run porta il corpus. Ogni Task da' una sola decisione. Una bozza riparte dal ramo di
+# base, e registra di nuovo, uguali, le decisioni dei Task arrivati nel suo ramo e non ancora nel ramo di base. Una
+# decisione che quella regola o la verifica del corpus respingono resta in attesa, con la sua integrazione, nel file
+# accanto al punto di partenza: la run successiva la riprova prima delle integrazioni nuove. Il ramo di integrazione
+# dei repository sorgente e' SOURCE_BRANCH, di default il ramo di destinazione: un repository che non ha quel ramo si
+# legge su main.
 
 . "$PSScriptRoot/TaskDecision.ps1"
 
@@ -44,6 +45,7 @@ function Get-RegistrationSettings {
         Sources            = $sources
         DecisionsDirectory = Get-Setting $env:DECISIONS_DIRECTORY 'docs/decisions'
         BaselineFile       = Get-Setting $env:ADR_REGISTER_BASELINE '.decisions-baseline'
+        PendingFile        = Get-Setting $env:ADR_REGISTER_PENDING '.decisions-pending'
         BaseBranch         = (Get-Setting $env:BASE_BRANCH 'main') -replace '^refs/heads/', ''
         TargetBranch       = (Get-Setting $env:TARGET_BRANCH 'main') -replace '^refs/heads/', ''
         SourceBranch       = (Get-Setting $env:SOURCE_BRANCH (Get-Setting $env:TARGET_BRANCH 'main')) -replace '^refs/heads/', ''
@@ -139,18 +141,28 @@ function Get-PullRequest($Settings, [int]$Id) {
     return (Invoke-DevOpsApi $Settings "git/pullrequests/$Id").Body
 }
 
-function Test-DevelopmentPullRequest($PullRequest, $Source) {
+# Una PR verso il ramo di sviluppo che parte dal ramo principale, dal ramo di integrazione o dal ramo sorgente della
+# promozione e' un back-merge o una promozione intermedia: riporta lavoro gia' contato, non lavoro nuovo.
+function Get-FlowBranches($Source, [string]$Branch, $Promotion) {
+    $names = @('main', $Branch, $Source.DevelopmentBranch)
+    $branches = @($names | ForEach-Object { "refs/heads/$_" }) + "$($Promotion.sourceRefName)"
+    return @($branches | Where-Object { $_ } | Sort-Object -Unique)
+}
+
+function Test-DevelopmentPullRequest($PullRequest, $Source, [string[]]$FlowBranches) {
     return $PullRequest.status -eq 'completed' -and $PullRequest.repository.name -eq $Source.Name -and
-    $PullRequest.targetRefName -eq "refs/heads/$($Source.DevelopmentBranch)"
+    $PullRequest.targetRefName -eq "refs/heads/$($Source.DevelopmentBranch)" -and
+    $FlowBranches -notcontains "$($PullRequest.sourceRefName)"
 }
 
 # Azure Repos chiude ogni PR con il commit "Merged PR <numero>: <titolo>": i commit di una promozione
 # nominano cosi' le PR che porta nel ramo principale, anche quelle passate da un ramo intermedio.
-function Get-DevelopmentPullRequests($Settings, $Source, $Integration) {
+function Get-DevelopmentPullRequests($Settings, $Source, $Integration, [string]$Branch) {
     if (-not $Source.DevelopmentBranch) { return @([int]$Integration.pullRequestId) }
+    $flowBranches = Get-FlowBranches $Source $Branch $Integration
     $ids = @(Get-PullRequestCommitMessages $Settings $Source.Name $Integration.pullRequestId |
         Where-Object { $_ -match '^Merged PR (\d+):' } | ForEach-Object { [int]$Matches[1] } | Sort-Object -Unique)
-    return @($ids | Where-Object { Test-DevelopmentPullRequest (Get-PullRequest $Settings $_) $Source })
+    return @($ids | Where-Object { Test-DevelopmentPullRequest (Get-PullRequest $Settings $_) $Source $flowBranches })
 }
 
 function Get-LinkedWorkItems($Settings, [string]$Repository, [int]$PullRequest) {
@@ -179,7 +191,7 @@ function Get-Integrations($Settings, [hashtable]$Branches, [DateTimeOffset]$From
         $branch = $Branches[$source.Name]
         foreach ($integration in Get-CompletedPullRequests $Settings $source.Name $branch $From $To) {
             $promotion = if ($source.DevelopmentBranch) { [int]$integration.pullRequestId } else { $null }
-            foreach ($pullRequest in Get-DevelopmentPullRequests $Settings $source $integration) {
+            foreach ($pullRequest in Get-DevelopmentPullRequests $Settings $source $integration $branch) {
                 New-Integration $source $branch $pullRequest $promotion $integration.closedDate (Get-LinkedWorkItems $Settings $source.Name $pullRequest)
             }
         }
@@ -199,18 +211,23 @@ function Get-Task($Settings, [int]$Id) {
     }
 }
 
-# Il punto di partenza e' quello del ramo di base: la bozza non ne ha uno suo, riparte ogni volta dal documento
-# ufficiale.
-function Read-Baseline($Settings) {
-    $remote = Invoke-RegistrationGit ls-remote origin "refs/heads/$($Settings.BaseBranch)"
-    if (-not "$remote".Trim()) { return $null }
-    Invoke-RegistrationGit fetch -q origin "+refs/heads/$($Settings.BaseBranch):refs/remotes/origin/$($Settings.BaseBranch)" | Out-Null
-    $object = "refs/remotes/origin/$($Settings.BaseBranch):$($Settings.BaselineFile -replace '\\', '/' -replace '^\./', '')"
+function Read-BaseBranchFile($Settings, [string]$Path) {
+    $object = "refs/remotes/origin/$($Settings.BaseBranch):$($Path -replace '\\', '/' -replace '^\./', '')"
     git cat-file -e $object 2>$null
     $found = $LASTEXITCODE -eq 0
     $global:LASTEXITCODE = 0
     if (-not $found) { return $null }
-    $text = (Invoke-RegistrationGit show $object) -join "`n"
+    return (Invoke-RegistrationGit show $object) -join "`n"
+}
+
+# Il punto di partenza e le decisioni in attesa sono quelli del ramo di base: la bozza non ne ha di suoi, riparte ogni
+# volta dal documento ufficiale.
+function Read-Baseline($Settings) {
+    $remote = Invoke-RegistrationGit ls-remote origin "refs/heads/$($Settings.BaseBranch)"
+    if (-not "$remote".Trim()) { return $null }
+    Invoke-RegistrationGit fetch -q origin "+refs/heads/$($Settings.BaseBranch):refs/remotes/origin/$($Settings.BaseBranch)" | Out-Null
+    $text = Read-BaseBranchFile $Settings $Settings.BaselineFile
+    if ($null -eq $text) { return $null }
     return [DateTimeOffset]::Parse($text.Trim(), [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
 }
 
@@ -342,6 +359,59 @@ function Test-TaskHandled($Run, [int]$Task) {
     return $Run.Seen.ContainsKey($Task) -or $Run.Corpus.Tasks.ContainsKey($Task)
 }
 
+function New-PendingDecision([int]$Task, $Integration, [string[]]$Reasons) {
+    return [pscustomobject]@{ Task = $Task; Integration = Get-IntegrationLabel $Integration; Reasons = @($Reasons); Record = $Integration }
+}
+
+function Get-PendingDecisionMessage($Pending) {
+    return "Decisione del Task $($Pending.Task) non registrata ($($Pending.Integration)): $($Pending.Reasons -join '; ')"
+}
+
+function ConvertTo-PendingText([object[]]$Pending) {
+    $entries = @($Pending | Sort-Object Task | ForEach-Object {
+            [ordered]@{
+                task        = $_.Task
+                repository  = $_.Record.Repository
+                branch      = $_.Record.Branch
+                pullRequest = $_.Record.PullRequest
+                promotion   = $_.Record.Promotion
+                closed      = $_.Record.Closed.UtcDateTime.ToString('o')
+                reasons     = @($_.Reasons)
+            }
+        })
+    return (ConvertTo-Json -InputObject $entries -Depth 5) + "`n"
+}
+
+function ConvertFrom-PendingText([string]$Text) {
+    if (-not $Text.Trim()) { return @() }
+    return @($Text | ConvertFrom-Json | ForEach-Object {
+            $source = [pscustomobject]@{ Name = $_.repository }
+            $integration = New-Integration $source $_.branch $_.pullRequest $_.promotion ([DateTimeOffset]$_.closed)
+            New-PendingDecision $_.task $integration @($_.reasons)
+        })
+}
+
+function Read-PendingDecisions($Settings) {
+    return @(ConvertFrom-PendingText "$(Read-BaseBranchFile $Settings $Settings.PendingFile)")
+}
+
+function Save-PendingDecisions($Settings, [object[]]$Pending) {
+    $path = Get-FullPath $Settings.PendingFile
+    if (-not $Pending) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        return
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
+    [IO.File]::WriteAllText($path, (ConvertTo-PendingText $Pending))
+}
+
+# La verifica dopo la PR del documento: i Task in attesa nel checkout, con la loro integrazione e i motivi.
+function Get-PendingDecisionIssues([string]$Path) {
+    $full = Get-FullPath $Path
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return @() }
+    return @(ConvertFrom-PendingText ([IO.File]::ReadAllText($full)) | ForEach-Object { Get-PendingDecisionMessage $_ })
+}
+
 function New-RegistrationRun($Settings) {
     return @{
         Corpus      = Get-Corpus $Settings
@@ -355,13 +425,29 @@ function New-RegistrationRun($Settings) {
 
 function Register-IntegratedTask($Settings, $Run, $Task, $Integration) {
     $result = Add-Decision $Settings $Run.Corpus $Task $Integration $Run.KnownIssues
-    $label = Get-IntegrationLabel $Integration
     if ($result.Registered) {
         $Run.Registered.Add($result.Registered)
-        $Run.Lines.Add("- $($result.Registered): Task $($Task.Id), $label")
+        $Run.Lines.Add("- $($result.Registered): Task $($Task.Id), $(Get-IntegrationLabel $Integration)")
         return
     }
-    $Run.Rejected.Add([pscustomobject]@{ Task = $Task.Id; Integration = $label; Reasons = @($result.Reasons) })
+    $Run.Rejected.Add((New-PendingDecision $Task.Id $Integration $result.Reasons))
+}
+
+function Register-WorkItem($Settings, $Run, [int]$WorkItem, $Integration) {
+    if (Test-TaskHandled $Run $WorkItem) { return }
+    $Run.Seen[$WorkItem] = $true
+    $task = Get-Task $Settings $WorkItem
+    if ($task) { Register-IntegratedTask $Settings $Run $task $Integration }
+}
+
+function Get-RunDescription($Run) {
+    $lines = @()
+    if ($Run.Registered.Count) { $lines += @('Decisioni dei Task arrivati nel ramo principale:') + $Run.Lines }
+    if ($Run.Rejected.Count) {
+        $lines += 'Task in attesa di una decisione valida, riprovati alla run successiva:'
+        $lines += @($Run.Rejected | ForEach-Object { "- Task $($_.Task) ($($_.Integration)): $($_.Reasons -join '; ')" })
+    }
+    return $lines
 }
 
 function Save-Description($Settings, [string[]]$Lines) {
@@ -375,8 +461,8 @@ function New-Outcome([string]$Status, [string[]]$Lines, [bool]$Publish, [string[
     return @{ Status = $Status; Lines = $Lines; Publish = $Publish; Registered = $Registered; Rejected = $Rejected }
 }
 
-# Una decisione respinta ferma la run prima del punto di partenza nuovo: la run successiva rilegge le stesse
-# integrazioni, e la decisione corretta nel Task entra.
+# I Task in attesa si riprovano prima delle integrazioni nuove. Una decisione respinta non ferma le altre: il punto di
+# partenza avanza e il Task resta in attesa, cosi' il documento esce e la verifica dopo la sua PR fa fallire la run.
 function Invoke-DecisionRegistration($Settings) {
     $now = Get-ServerNow $Settings
     $baseline = Read-Baseline $Settings
@@ -388,19 +474,22 @@ function Invoke-DecisionRegistration($Settings) {
     }
 
     $run = New-RegistrationRun $Settings
+    $pending = @(Read-PendingDecisions $Settings)
+    foreach ($decision in $pending) { Register-WorkItem $Settings $run $decision.Task $decision.Record }
     $branches = Get-IntegrationBranches $Settings
     foreach ($integration in Get-Integrations $Settings $branches $baseline $now) {
-        foreach ($workItem in $integration.WorkItems) {
-            if (Test-TaskHandled $run $workItem) { continue }
-            $run.Seen[$workItem] = $true
-            $task = Get-Task $Settings $workItem
-            if ($task) { Register-IntegratedTask $Settings $run $task $integration }
-        }
+        foreach ($workItem in $integration.WorkItems) { Register-WorkItem $Settings $run $workItem $integration }
     }
 
-    if ($run.Rejected.Count) { return New-Outcome 'rejected' $run.Lines $false $run.Registered $run.Rejected }
-    if (-not $run.Registered.Count) { return New-Outcome 'unchanged' @('Nessuna decisione da registrare') $false }
+    $pendingChanged = (ConvertTo-PendingText $run.Rejected) -ne (ConvertTo-PendingText $pending)
+    if (-not $run.Registered.Count -and -not $pendingChanged) {
+        if ($run.Rejected.Count) { Save-Description $Settings (Get-RunDescription $run) }
+        return New-Outcome 'unchanged' (@('Nessuna decisione da registrare') + (Get-RunDescription $run)) $false @() $run.Rejected
+    }
     Save-Baseline $Settings $now
-    Save-Description $Settings (@('Decisioni dei Task arrivati nel ramo principale:') + $run.Lines)
-    return New-Outcome 'registered' $run.Lines $true $run.Registered
+    Save-PendingDecisions $Settings $run.Rejected
+    $lines = Get-RunDescription $run
+    Save-Description $Settings $lines
+    $status = if ($run.Rejected.Count) { 'pending' } else { 'registered' }
+    return New-Outcome $status $lines $true $run.Registered $run.Rejected
 }
