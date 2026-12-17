@@ -664,6 +664,34 @@ Describe 'Funzionalità: Solo il lavoro dei rami di lavoro, e una decisione resp
         }
     }
 
+    Context 'Scenario: Una promozione verso main che contiene un back-merge da main verso il ramo di sviluppo non porta i suoi Task' {
+        BeforeAll {
+            New-PendingRepository
+            $routes = Set-Board @(Promotion 1402 @(@{ Id = 1330; WorkItems = @(1630) }, @{ Id = 1331; WorkItems = @(1631); Source = 'main' }) -Source 'staging') @{
+                1630 = @{ Description = New-TaskAdr 'Lavoro promosso in main' }
+                1631 = @{ Description = '' }
+            }
+            $script:Routes = $routes
+            $script:Outcome = Invoke-Registration
+            $script:Paths = Get-RequestedPaths
+            $script:BackMerge = (Get-AzureDevOpsRequests $Stub | Where-Object Path -EQ "/$Project/_apis/git/pullrequests/1331" | Select-Object -First 1)
+        }
+
+        It 'Allora solo la decisione del Task della PR dal ramo di lavoro entra nel corpus' {
+            $Outcome.Status | Should -Be 'registered'
+            @(Get-NewDecisions).Name | Should -Be @('0004-lavoro-promosso-in-main.md')
+        }
+
+        It 'E il back-merge da refs/heads/main non porta Task' {
+            $BackMerge | Should -Not -BeNullOrEmpty -Because 'la PR del back-merge si legge, con il suo ramo sorgente'
+            $Routes["GET /$Project/_apis/git/pullrequests/1331"].body.sourceRefName | Should -Be 'refs/heads/main'
+            $Routes["GET /$Project/_apis/git/pullrequests/1331"].body.targetRefName | Should -Be 'refs/heads/dev'
+            $Paths | Should -Not -Contain "/$Project/_apis/git/repositories/Negozio.Api/pullRequests/1331/workitems"
+            $Paths | Should -Not -Contain "/$Project/_apis/wit/workitems/1631"
+            Get-PendingFile | Should -BeNullOrEmpty
+        }
+    }
+
     Context 'Scenario: Una PR dal ramo principale verso il ramo di sviluppo non porta Task' {
         BeforeAll {
             New-PendingRepository

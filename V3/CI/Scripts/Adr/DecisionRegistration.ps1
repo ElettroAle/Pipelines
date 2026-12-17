@@ -144,7 +144,8 @@ function Get-PullRequest($Settings, [int]$Id) {
 # Una PR verso il ramo di sviluppo che parte dal ramo principale, dal ramo di integrazione o dal ramo sorgente della
 # promozione e' un back-merge o una promozione intermedia: riporta lavoro gia' contato, non lavoro nuovo.
 function Get-FlowBranches($Source, [string]$Branch, $Promotion) {
-    $branches = @('main', $Branch, $Source.DevelopmentBranch | ForEach-Object { "refs/heads/$_" }) + "$($Promotion.sourceRefName)"
+    $names = @('main', $Branch, $Source.DevelopmentBranch)
+    $branches = @($names | ForEach-Object { "refs/heads/$_" }) + "$($Promotion.sourceRefName)"
     return @($branches | Where-Object { $_ } | Sort-Object -Unique)
 }
 
