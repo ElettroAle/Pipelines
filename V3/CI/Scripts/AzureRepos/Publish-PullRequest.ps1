@@ -11,6 +11,10 @@
 # pipeline, prove e guide, e il controllo di qualita' delle sue PR girerebbe su file vecchi.
 # PULL_REQUEST_DESCRIPTION_FILE aggiunge alla descrizione i file scritti dai passi precedenti, separati da punto e
 # virgola, che esistono: ad esempio le correzioni che quei passi hanno fatto senza fermarsi.
+# Con PULL_REQUEST_WAIT_MINUTES maggiore di zero, una PR in completamento automatico e non in bozza si aspetta finche'
+# non entra nella destinazione: chi tiene un lock sulla destinazione lo tiene fino al suo ingresso, e la run in fila
+# non legge una destinazione senza la PR. Il passo fallisce se la PR viene abbandonata, se una policy bloccante la
+# rifiuta o allo scadere del tempo.
 
 $ErrorActionPreference = 'Stop'
 
@@ -27,7 +31,12 @@ $OriginLabel = if ($env:PULL_REQUEST_ORIGIN_LABEL) { $env:PULL_REQUEST_ORIGIN_LA
 $AutoComplete = "$env:PULL_REQUEST_AUTO_COMPLETE" -ne 'false'
 $DeleteSourceBranch = "$env:PULL_REQUEST_DELETE_SOURCE_BRANCH" -ne 'false'
 $Draft = "$env:PULL_REQUEST_DRAFT" -eq 'true'
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+$WaitMinutes = if ($env:PULL_REQUEST_WAIT_MINUTES) { [double]::Parse($env:PULL_REQUEST_WAIT_MINUTES, $Invariant) } else { 0 }
+$WaitIntervalSeconds = if ($env:PULL_REQUEST_WAIT_INTERVAL_SECONDS) { [double]::Parse($env:PULL_REQUEST_WAIT_INTERVAL_SECONDS, $Invariant) } else { 20 }
 $ApiVersion = '7.1'
+# L'API delle valutazioni delle policy esiste solo in anteprima.
+$PolicyApiVersion = '7.1-preview.1'
 # Il limite della descrizione di una PR di Azure Repos.
 $MaxDescriptionLength = 4000
 
@@ -50,16 +59,20 @@ function Test-RemoteBranch([string]$Name) {
     return [bool]"$found".Trim()
 }
 
+function Get-ProjectApi {
+    return "$($env:SYSTEM_COLLECTIONURI.TrimEnd('/'))/$env:SYSTEM_TEAMPROJECT/_apis"
+}
+
 function Get-RepositoryApi {
     $origin = "$(git remote get-url origin)".Trim()
     $name = ($origin.TrimEnd('/') -split '[\\/]')[-1] -replace '\.git$', ''
-    return "$($env:SYSTEM_COLLECTIONURI.TrimEnd('/'))/$env:SYSTEM_TEAMPROJECT/_apis/git/repositories/$name"
+    return "$(Get-ProjectApi)/git/repositories/$name"
 }
 
-function Invoke-Api([string]$Method, [string]$Url, $Body) {
+function Invoke-Api([string]$Method, [string]$Url, $Body, [string]$Version = $ApiVersion) {
     $headers = @{ Authorization = "Bearer $env:SYSTEM_ACCESSTOKEN" }
     $separator = if ($Url.Contains('?')) { '&' } else { '?' }
-    $parameters = @{ Method = $Method; Uri = "$Url${separator}api-version=$ApiVersion"; Headers = $headers; ContentType = 'application/json; charset=utf-8' }
+    $parameters = @{ Method = $Method; Uri = "$Url${separator}api-version=$Version"; Headers = $headers; ContentType = 'application/json; charset=utf-8' }
     if ($null -ne $Body) { $parameters.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 10)) }
     return Invoke-RestMethod @parameters
 }
@@ -193,6 +206,38 @@ function Update-PullRequest([string]$Api, $PullRequest) {
     return $PullRequest
 }
 
+function Get-RejectingPolicies($PullRequest) {
+    $artifact = "vstfs:///CodeReview/CodeReviewId/$($PullRequest.repository.project.id)/$($PullRequest.pullRequestId)"
+    $evaluations = @((Invoke-Api 'GET' "$(Get-ProjectApi)/policy/evaluations?artifactId=$([uri]::EscapeDataString($artifact))" $null $PolicyApiVersion).value)
+    return @($evaluations | Where-Object { $_.status -eq 'rejected' -and $_.configuration.isBlocking } | ForEach-Object {
+            if ($_.configuration.settings.displayName) { $_.configuration.settings.displayName } else { $_.configuration.type.displayName }
+        })
+}
+
+function Wait-PullRequestCompleted([string]$Api, [int]$Id) {
+    $minutes = $WaitMinutes.ToString($Invariant)
+    $deadline = [DateTime]::UtcNow.AddMinutes($WaitMinutes)
+    Write-Host "Attesa del completamento della PR $Id in $Target, al massimo $minutes minuti"
+    while ($true) {
+        $pullRequest = Invoke-Api 'GET' "$Api/pullrequests/$Id" $null
+        if ($pullRequest.status -eq 'completed') { Write-Host "PR $Id completata in $Target"; return }
+        if ($pullRequest.status -eq 'abandoned') { throw "PR $Id abbandonata prima di entrare in $Target" }
+        $rejecting = Get-RejectingPolicies $pullRequest
+        if ($rejecting) { throw "PR $Id rifiutata dalla policy bloccante $($rejecting -join ', ')" }
+        if ([DateTime]::UtcNow -ge $deadline) { throw "PR $Id non completata entro $minutes minuti" }
+        Start-Sleep -Milliseconds ([int]($WaitIntervalSeconds * 1000))
+    }
+}
+
+function Wait-PullRequest([string]$Api, [int]$Id) {
+    if ($WaitMinutes -le 0) { return }
+    if ($Draft -or -not $AutoComplete) {
+        Write-Host "##vso[task.logissue type=warning]pull request: PR $Id in bozza o senza completamento automatico: nessuna attesa"
+        return
+    }
+    Wait-PullRequestCompleted $Api $Id
+}
+
 function Remove-StaleBranch([string]$Api, [bool]$BranchExists) {
     if (-not $BranchExists -or (Get-ActivePullRequest $Api)) { return }
     Invoke-Git . push -q origin --delete $Branch | Out-Null
@@ -218,6 +263,7 @@ function Publish-PullRequest {
         $active = Get-ActivePullRequest $api
         $pullRequest = if ($active) { Update-PullRequest $api $active } else { New-PullRequest $api }
         Write-Host "PR $($pullRequest.pullRequestId) da $Branch verso $Target"
+        Wait-PullRequest $api $pullRequest.pullRequestId
     }
     finally {
         git worktree remove --force $worktree 2>&1 | Out-Null
