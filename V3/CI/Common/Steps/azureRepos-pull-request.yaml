@@ -9,11 +9,9 @@
 # dalle cartelle prevale, cosi' la PR non resta in conflitto. Se il contenuto non differisce da targetBranch
 # non si apre nessuna PR; una PR attiva sullo stesso ramo si aggiorna. Con baseBranch diverso da targetBranch, come
 # la bozza che riparte ogni volta dal documento ufficiale, fuori dalle cartelle prevale baseBranch: la destinazione
-# riceve cosi' anche pipeline, prove e guide del documento ufficiale. Con waitMinutes il passo finisce solo quando la
-# PR in completamento automatico, non in bozza, e' entrata in targetBranch: un lock tenuto dal job dura fino a li', e
-# la run in fila non legge una destinazione senza la PR. L'identita' della build deve poter contribuire al
-# repository, creare rami e contribuire alle PR e leggere le valutazioni delle policy; il repository e' quello di
-# origin del checkout, nel progetto della pipeline.
+# riceve cosi' anche pipeline, prove e guide del documento ufficiale. L'identita' della build deve poter
+# contribuire al repository, creare rami e contribuire alle PR; il repository e' quello di origin del
+# checkout, nel progetto della pipeline.
 #
 # Riusato da:
 #   il consumer, dopo i passi che scrivono i file da proporre, ad esempio la PR unica della run del documento
@@ -36,10 +34,6 @@
 #   autoComplete       → completamento automatico a nome dell'identita' della build (default: true)
 #   deleteSourceBranch → cancella il ramo al completamento (default: true)
 #   draft              → apre la PR come bozza (default: false)
-#   waitMinutes        → minuti al massimo di attesa del completamento della PR: il passo fallisce se la PR viene
-#                        abbandonata, se una policy bloccante la rifiuta o allo scadere; senza completamento
-#                        automatico o in bozza non aspetta e avvisa (default: 0, non aspetta)
-#   waitIntervalSeconds → secondi fra due letture della PR durante l'attesa (default: 20)
 #   condition          → condizione del passo, es. una variabile scritta da un passo precedente
 #                        (default: succeeded())
 #   workingDirectory   → checkout del repository della PR (default: $(Build.SourcesDirectory))
@@ -98,14 +92,6 @@ parameters:
     type: boolean
     default: false
 
-  - name: waitMinutes
-    type: number
-    default: 0
-
-  - name: waitIntervalSeconds
-    type: number
-    default: 20
-
   - name: condition
     type: string
     default: 'succeeded()'
@@ -142,6 +128,4 @@ steps:
       PULL_REQUEST_AUTO_COMPLETE: ${{ parameters.autoComplete }}
       PULL_REQUEST_DELETE_SOURCE_BRANCH: ${{ parameters.deleteSourceBranch }}
       PULL_REQUEST_DRAFT: ${{ parameters.draft }}
-      PULL_REQUEST_WAIT_MINUTES: ${{ parameters.waitMinutes }}
-      PULL_REQUEST_WAIT_INTERVAL_SECONDS: ${{ parameters.waitIntervalSeconds }}
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)

@@ -29,20 +29,10 @@ BeforeAll {
     $script:Generated = 'docs/architecture/c4/generated'
     $script:Workspaces = [System.Collections.Generic.List[string]]::new()
 
-    function Reset-Stub([object[]]$Active = @(), [int]$Status = 200, [string[]]$Statuses = @(), [object[]]$Evaluations = @()) {
+    function Reset-Stub([object[]]$Active = @(), [int]$Status = 200) {
         Get-ChildItem $StubState -File | Remove-Item -Force
         if ($Active.Count) { [IO.File]::WriteAllText((Join-Path $StubState 'active.json'), (ConvertTo-Json @($Active) -Depth 6)) }
         if ($Status -ne 200) { [IO.File]::WriteAllText((Join-Path $StubState 'status'), "$Status") }
-        if ($Statuses.Count) { [IO.File]::WriteAllLines((Join-Path $StubState 'statuses'), $Statuses) }
-        if ($Evaluations.Count) { [IO.File]::WriteAllText((Join-Path $StubState 'evaluations.json'), (ConvertTo-Json @($Evaluations) -Depth 8)) }
-    }
-
-    function Get-PullRequestReads([string]$Id) {
-        return @(Get-StubRequests | Where-Object { $_.method -eq 'GET' -and $_.url -match "/pullrequests/$Id\?" })
-    }
-
-    function New-PolicyEvaluation([string]$Name, [string]$Status, [bool]$Blocking = $true) {
-        return @{ evaluationId = "$(New-Guid)"; status = $Status; configuration = @{ isBlocking = $Blocking; isEnabled = $true; type = @{ displayName = 'Build' }; settings = @{ displayName = $Name } } }
     }
 
     function Get-StubRequests {
@@ -134,7 +124,6 @@ BeforeAll {
             PULL_REQUEST_AUTO_COMPLETE = ''; PULL_REQUEST_DELETE_SOURCE_BRANCH = ''; PULL_REQUEST_DRAFT = ''
             SYSTEM_COLLECTIONURI = "$StubEndpoint/org/"; SYSTEM_TEAMPROJECT = 'Contoso Shop'; SYSTEM_ACCESSTOKEN = ''
             BUILD_REQUESTEDFOR = ''; BUILD_REQUESTEDFOREMAIL = ''
-            PULL_REQUEST_WAIT_MINUTES = ''; PULL_REQUEST_WAIT_INTERVAL_SECONDS = ''
         }
         $Environment.Keys | ForEach-Object { $variables[$_] = $Environment[$_] }
         $previous = @{}
@@ -561,136 +550,6 @@ Describe 'Publish-PullRequest' {
         It 'fallisce' { $result.ExitCode | Should -Be 1 }
 
         It 'segnala l''errore della PR' { $result.Output | Should -Match '##vso\[task\.logissue type=error\]pull request: ' }
-    }
-
-    Context 'con l''attesa del completamento e la PR che entra nella destinazione' {
-        BeforeAll {
-            Reset-Stub -Statuses @('active', 'active', 'completed')
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
-            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
-            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_WAIT_MINUTES = '1'; PULL_REQUEST_WAIT_INTERVAL_SECONDS = '0.05' }
-            $requests = Get-StubRequests
-        }
-
-        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
-
-        It 'legge la PR finche'' non e'' completata' { (Get-PullRequestReads 101).Count | Should -Be 3 }
-
-        It 'cerca le valutazioni delle policy della PR nel suo progetto' {
-            $evaluations = @($requests | Where-Object { $_.method -eq 'GET' -and $_.url -match '/policy/evaluations\?' })
-            $evaluations.Count | Should -Be 2
-            [uri]::UnescapeDataString($evaluations[0].url) | Should -Match '^/org/Contoso Shop/_apis/policy/evaluations\?artifactId=vstfs:///CodeReview/CodeReviewId/project-id/101&'
-        }
-
-        It 'dice che la PR e'' entrata nella destinazione' { $result.Output | Should -Match 'PR 101 completata in main' }
-    }
-
-    Context 'con l''attesa del completamento e la PR abbandonata' {
-        BeforeAll {
-            Reset-Stub -Statuses @('active', 'abandoned')
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
-            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
-            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_WAIT_MINUTES = '1'; PULL_REQUEST_WAIT_INTERVAL_SECONDS = '0.05' }
-        }
-
-        It 'fallisce' { $result.ExitCode | Should -Be 1 }
-
-        It 'nomina la PR abbandonata' { $result.Output | Should -Match '##vso\[task\.logissue type=error\]pull request: PR 101 abbandonata' }
-    }
-
-    Context 'con l''attesa del completamento e una policy bloccante che rifiuta la PR' {
-        BeforeAll {
-            Reset-Stub -Evaluations @(
-                (New-PolicyEvaluation 'Quality del documento' 'rejected'),
-                (New-PolicyEvaluation 'Controllo facoltativo' 'rejected' $false),
-                (New-PolicyEvaluation 'Revisori' 'approved')
-            )
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
-            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
-            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_WAIT_MINUTES = '1'; PULL_REQUEST_WAIT_INTERVAL_SECONDS = '0.05' }
-        }
-
-        It 'fallisce' { $result.ExitCode | Should -Be 1 }
-
-        It 'nomina la PR e la policy bloccante, non quella facoltativa' {
-            $result.Output | Should -Match '##vso\[task\.logissue type=error\]pull request: PR 101 rifiutata dalla policy bloccante Quality del documento'
-            $result.Output | Should -Not -Match 'Controllo facoltativo'
-        }
-    }
-
-    Context 'con l''attesa del completamento e la PR ancora attiva allo scadere del tempo' {
-        BeforeAll {
-            Reset-Stub
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
-            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
-            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_WAIT_MINUTES = '0.005'; PULL_REQUEST_WAIT_INTERVAL_SECONDS = '0.05' }
-        }
-
-        It 'fallisce' { $result.ExitCode | Should -Be 1 }
-
-        It 'dice che la PR non e'' completata nel tempo indicato' { $result.Output | Should -Match '##vso\[task\.logissue type=error\]pull request: PR 101 non completata entro 0[.,]005 minuti' }
-
-        It 'ha letto la PR piu'' di una volta prima di arrendersi' { (Get-PullRequestReads 101).Count | Should -BeGreaterThan 1 }
-    }
-
-    Context 'con l''attesa del completamento e la parte uguale a quella della destinazione' {
-        BeforeAll {
-            Reset-Stub
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'uguale' }
-            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_WAIT_MINUTES = '1'; PULL_REQUEST_WAIT_INTERVAL_SECONDS = '0.05' }
-        }
-
-        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
-
-        It 'non aspetta nessuna PR' {
-            @(Get-StubRequests | Where-Object { $_.url -match '/pullrequests/\d+\?|/policy/evaluations' }).Count | Should -Be 0
-            $result.Output | Should -Not -Match 'Attesa'
-        }
-    }
-
-    Context 'con l''attesa del completamento e la PR <Kind>' -ForEach @(
-        @{ Kind = 'in bozza'; Environment = @{ PULL_REQUEST_DRAFT = 'True' } },
-        @{ Kind = 'senza completamento automatico'; Environment = @{ PULL_REQUEST_AUTO_COMPLETE = 'False' } }
-    ) {
-        BeforeAll {
-            Reset-Stub
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
-            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
-            $result = Invoke-PullRequest $checkout (@{ PULL_REQUEST_WAIT_MINUTES = '1'; PULL_REQUEST_WAIT_INTERVAL_SECONDS = '0.05' } + $Environment)
-        }
-
-        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
-
-        It 'non legge la PR' { (Get-PullRequestReads 101).Count | Should -Be 0 }
-
-        It 'avvisa che non aspetta' { $result.Output | Should -Match '##vso\[task\.logissue type=warning\]pull request: PR 101 in bozza o senza completamento automatico: nessuna attesa' }
-    }
-
-    Context 'senza attesa del completamento' {
-        BeforeAll {
-            Reset-Stub -Statuses @('completed')
-            $checkout = New-Checkout @{ "$Generated/contoso.shop.ai.dsl" = 'vecchia' }
-            Write-Files $checkout.Clone @{ "$Generated/contoso.shop.ai.dsl" = 'nuova' }
-            $result = Invoke-PullRequest $checkout @{ PULL_REQUEST_WAIT_MINUTES = '0' }
-        }
-
-        It 'termina senza errori' { $result.ExitCode | Should -Be 0 -Because $result.Output }
-
-        It 'apre la PR' { @(Get-StubRequests | Where-Object method -EQ 'POST').Count | Should -Be 1 }
-
-        It 'non legge la PR ne'' le sue policy' {
-            @(Get-StubRequests | Where-Object { $_.method -eq 'GET' -and $_.url -match '/pullrequests/\d+\?|/policy/evaluations' }).Count | Should -Be 0
-        }
-
-        It 'non avvisa' { $result.Output | Should -Not -Match 'type=warning' }
-    }
-
-    It 'azureRepos-pull-request.yaml riceve il tempo massimo di attesa, zero per default, e l''intervallo delle letture' {
-        $template = [IO.File]::ReadAllText((Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Common/Steps/azureRepos-pull-request.yaml")) -replace "`r`n", "`n"
-        $template | Should -Match '(?m)^  - name: waitMinutes\n    type: number\n    default: 0$'
-        $template | Should -Match '(?m)^  - name: waitIntervalSeconds\n    type: number\n    default: 20$'
-        $template | Should -Match '(?m)^      PULL_REQUEST_WAIT_MINUTES: \$\{\{ parameters\.waitMinutes \}\}$'
-        $template | Should -Match '(?m)^      PULL_REQUEST_WAIT_INTERVAL_SECONDS: \$\{\{ parameters\.waitIntervalSeconds \}\}$'
     }
 
     It 'fallisce senza il ramo' {
