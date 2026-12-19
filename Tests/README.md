@@ -22,6 +22,8 @@ Tests/
     │   ├── Adr/                # Test-AdrCorpus, Test-DecisionClasses, Repair-DecisionClasses, TaskDecision
     │   ├── Arc42/              # Test-Arc42Document, Publish-Arc42Wiki, PlantUml
     │   ├── AzureBoards/        # Test-PullRequestSources, PullRequestSourcesTemplates
+    │   ├── AzureRepos/         # Publish-PullRequest
+    │   │   └── Fixtures/       # Endpoint locale dell'API delle PR e delle valutazioni delle policy di Azure Repos
     │   │   └── Fixtures/       # Letture di un Word e di un PDF di Chrome: titoli numerati, indice, testo, link, immagini
     │   ├── Pandoc/             # Pandoc
     │   ├── Browser/            # Browser
@@ -358,6 +360,17 @@ funzioni di espressione di Azure Pipelines che usano (`and`, `not`, `eq`, `ne`, 
 | Gate sulle fonti della PR nel modulo di quality GitFlow | `ValidatePRSources` gira sulla PR verso `dev` in `enforce` (`refs/heads/dev` e `dev`), non verso `main` o `staging`, non in una run che non e' una PR, non in `off`; piu' rami scelti dal consumer; default `off` su `dev` nel modulo e nei due entry point, che inoltrano i parametri; job condiviso con checkout del repo dei template e step delle fonti, riusato dalla pipeline agnostica |
 | Corpus delle decisioni | `decisionsRepository` e `decisionsDirectory` dichiarati con il loro default e inoltrati da `Agnostic/quality-sources.yaml`, `GitFlow/Modules/quality.yaml`, `GitFlow/quality-dotNet.yaml`, `GitFlow/quality-angular.yaml` e `Common/Jobs/quality-sources.yaml`; lo step li passa allo script come `DECISIONS_REPOSITORY` e `DECISIONS_DIRECTORY` |
 | BuildAndTest dopo i gate della PR | Dipende da `ValidatePRTitle` e `ValidatePRSources`; parte con ogni combinazione di `Succeeded`, `SucceededWithIssues`, `Skipped`, non parte se uno dei due fallisce |
+
+#### `Publish-PullRequest.Tests.ps1`
+
+Ogni scenario ha un origin bare locale e un clone come checkout della pipeline; l'API delle PR e delle valutazioni
+delle policy è l'endpoint locale di `AzureRepos/Fixtures/AzureReposStub.ps1`, che conserva le richieste e restituisce
+lo stato della PR da una sequenza, così l'attesa gira con un intervallo di pochi centesimi di secondo.
+
+| Suite | Scenario testato |
+|---|---|
+| Ramo e PR | Cartelle portate sul ramo, file fuori dalle cartelle come nella destinazione o nel ramo di base, ramo indietro integrato senza conflitti, nessuna PR senza differenze e ramo rimasto cancellato, PR attiva aggiornata, descrizione con i file dei passi e il commit d'origine, completamento automatico, bozza, strategia, errori dell'API |
+| Attesa del completamento | Con `PULL_REQUEST_WAIT_MINUTES` maggiore di zero: PR letta fino a `completed` ed esito riuscito; PR abbandonata, policy bloccante rifiutata (non quella facoltativa) o tempo scaduto fanno fallire il passo nominando la PR o la policy; nessuna PR senza differenze, nessuna attesa; in bozza o senza completamento automatico nessuna lettura e un avviso; con zero nessuna lettura della PR né delle policy |
 
 #### `DocumentSources.Tests.ps1`
 
