@@ -48,6 +48,11 @@ parameters:
     type: string
     default: ''
 
+  # Cartella analizzata: 'src' lascia fuori script, configurazione e progetti nativi di root.
+  - name: sonarSources
+    type: string
+    default: '.'
+
   - name: pool
     type: object
     default:
@@ -78,6 +83,7 @@ stages:
             sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
             sonarOrganization: ${{ parameters.sonarOrganization }}
             sonarProjectKey: ${{ parameters.sonarProjectKey }}
+            sonarSources: ${{ parameters.sonarSources }}
 
       publishSteps:
         - template: ../Common/Steps/angular-publish.yaml

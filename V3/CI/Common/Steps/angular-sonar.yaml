@@ -18,7 +18,7 @@
 #   sonarServiceConnection → nome della Service Connection ADO di tipo SonarCloud
 #   sonarOrganization      → nome organizzazione SonarCloud
 #   sonarProjectKey        → chiave univoca del progetto SonarCloud
-#   sonarSources           → cartella sorgenti (default: src, senza script, configurazione e progetti nativi di root)
+#   sonarSources           → cartella sorgenti (es. src; default: '.', tutta la root)
 #   sonarExtraProperties   → proprietà aggiuntive (es. coverage report path)
 #
 # Coverage Angular:
@@ -50,7 +50,7 @@ parameters:
 
   - name: sonarSources
     type: string
-    default: 'src'
+    default: '.'
 
   - name: sonarExtraProperties
     type: string

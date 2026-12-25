@@ -35,6 +35,11 @@ parameters:
     type: string
     default: ''
 
+  # Cartella analizzata: 'src' lascia fuori script, configurazione e progetti nativi di root.
+  - name: sonarSources
+    type: string
+    default: '.'
+
   # Pagina del wiki di progetto in cui anteporre le release notes delle run su main.
   - name: releaseNotesWikiPath
     type: string
@@ -103,6 +108,7 @@ stages:
             sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
             sonarOrganization: ${{ parameters.sonarOrganization }}
             sonarProjectKey: ${{ parameters.sonarProjectKey }}
+            sonarSources: ${{ parameters.sonarSources }}
 
       publishSteps:
         - template: ../Common/Steps/angular-publish.yaml
