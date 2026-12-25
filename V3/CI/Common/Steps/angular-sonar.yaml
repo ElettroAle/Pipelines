@@ -9,6 +9,8 @@
 # Riusato da:
 #   CI/GitFlow/quality-angular.yaml
 #   CI/Agnostic/quality-angular.yaml
+#   CI/GitFlow/publish-angular.yaml
+#   CI/Agnostic/publish-angular.yaml
 #
 # Parametri
 # ─────────
@@ -16,11 +18,16 @@
 #   sonarServiceConnection → nome della Service Connection ADO di tipo SonarCloud
 #   sonarOrganization      → nome organizzazione SonarCloud
 #   sonarProjectKey        → chiave univoca del progetto SonarCloud
-#   sonarSources           → cartella sorgenti (es. nome del progetto Angular)
+#   sonarSources           → cartella sorgenti (es. src; default: '.', tutta la root)
 #   sonarExtraProperties   → proprietà aggiuntive (es. coverage report path)
 #
 # Coverage Angular:
 #   sonarExtraProperties: 'sonar.javascript.lcov.reportPaths=<projectName>/coverage/lcov.info'
+#
+# Prove:
+#   I file *.spec.ts di sonarSources sono dichiarati come prove: Sonar li analizza come tali e non li conta nelle
+#   righe di codice del piano. sonarExtraProperties viene dopo e prevale: chi ridefinisce sonar.exclusions deve
+#   ripetere **/*.spec.ts, altrimenti gli stessi file risultano sia codice sia prove e l'analisi fallisce.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -65,7 +72,11 @@ steps:
         cliProjectKey: '${{ parameters.sonarProjectKey }}'
         cliProjectName: '${{ parameters.sonarProjectKey }}'
         cliSources: '${{ parameters.sonarSources }}'
-        extraProperties: '${{ parameters.sonarExtraProperties }}'
+        extraProperties: |
+          sonar.tests=${{ parameters.sonarSources }}
+          sonar.test.inclusions=**/*.spec.ts
+          sonar.exclusions=**/*.spec.ts
+          ${{ parameters.sonarExtraProperties }}
 
     - task: SonarCloudAnalyze@4
       displayName: 'SonarCloud Analyze'
