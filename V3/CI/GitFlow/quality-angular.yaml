@@ -38,8 +38,8 @@ parameters:
     type: string
     default: 'sonar.javascript.lcov.reportPaths=coverage/lcov.info'
 
-  # 'src' e non '.': il default di angular-sonar.yaml analizzerebbe anche
-  # e2e/scripts/config di root, oltre al codice applicativo.
+  # 'src' e non '.': la root porterebbe nell'analisi anche e2e, script e
+  # configurazione, oltre al codice applicativo.
   - name: sonarSources
     type: string
     default: 'src'
