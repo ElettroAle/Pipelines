@@ -52,9 +52,9 @@ steps:
     inputs:
       version: ${{ parameters.nodeVersion }}
 
-  - script: npm ci
-    displayName: 'Install Dependencies'
-    workingDirectory: $(Build.SourcesDirectory)/${{ parameters.projectName }}
+  - template: ./npm-install.yaml
+    parameters:
+      workingDirectory: '$(Build.SourcesDirectory)/${{ parameters.projectName }}'
 
   - ${{ if ne(parameters.version, '') }}:
     - script: npm version ${{ parameters.version }} --no-git-tag-version --allow-same-version

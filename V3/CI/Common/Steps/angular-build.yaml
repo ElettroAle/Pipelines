@@ -38,9 +38,9 @@ steps:
     inputs:
       version: ${{ parameters.nodeVersion }}
 
-  - script: npm ci
-    displayName: 'Install Dependencies'
-    workingDirectory: ${{ parameters.workingDirectory }}
+  - template: ./npm-install.yaml
+    parameters:
+      workingDirectory: '${{ parameters.workingDirectory }}'
 
   - script: npx ng build --configuration=${{ parameters.buildConfiguration }}
     displayName: 'Angular Build'

@@ -16,7 +16,8 @@ V3/
 │   │   │   ├── dotnet-quality.yaml
 │   │   │   ├── angular-build.yaml
 │   │   │   ├── angular-publish.yaml
-│   │   │   └── angular-quality.yaml
+│   │   │   ├── angular-quality.yaml
+│   │   │   └── npm-install.yaml
 │   │   ├── publish.yaml        # Orchestratore Build+Publish (agnostico)
 │   │   └── quality.yaml        # Orchestratore Quality gate (agnostico)
 │   │
@@ -157,6 +158,13 @@ Tutto su `main`. La CI produce artifact pre-release, la CD promote taglia il tag
 | `nodeVersion` | `$(nodeVersion)` | Versione Node.js |
 | `buildConfiguration` | `$(buildConfiguration)` | Configurazione Angular |
 | `outputDirectory` | `$(outputDirectory)` | Path output artifact |
+
+### `CI/Common/Steps/npm-install.yaml`
+| Parametro | Default | Descrizione |
+|---|---|---|
+| `workingDirectory` | `$(Build.SourcesDirectory)` | Directory con `package.json` e, se c'è, `.npmrc` |
+
+> **Nota:** se il progetto ha un `.npmrc`, il passo accede ai feed Azure Artifacts che dichiara prima di `npm ci`. L'identità della build deve poterli leggere.
 
 ### `CD/Common/Steps/appService-deploy.yaml`
 | Parametro | Default | Descrizione |

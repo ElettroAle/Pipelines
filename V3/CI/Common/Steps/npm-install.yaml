@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ── CI Step: npm Install ───────────────────────────────────────────────────────
+#
+# Step template condiviso per installare le dipendenze npm di un progetto.
+# Contiene: accesso ai feed Azure Artifacts dichiarati nel .npmrc del progetto, npm ci.
+#
+# Un progetto senza .npmrc salta l'accesso e installa dal registro pubblico. L'identità della
+# build deve poter leggere i feed dichiarati. Node.js lo installa il template che lo include.
+#
+# Riusato da:
+#   CI/Common/Steps/angular-build.yaml
+#   CI/Common/Steps/angular-publish.yaml
+#   CI/Common/Steps/angular-quality.yaml
+#
+# Parametri
+# ─────────
+#   workingDirectory → directory con package.json e .npmrc (default: $(Build.SourcesDirectory))
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: workingDirectory
+    type: string
+    default: '$(Build.SourcesDirectory)'
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+steps:
+  # npmAuthenticate fallisce se il file manca, e un template non può leggere i sorgenti in compilazione.
+  - powershell: |
+      $found = Test-Path -LiteralPath '${{ parameters.workingDirectory }}/.npmrc' -PathType Leaf
+      Write-Host "##vso[task.setvariable variable=npmrcFound]$("$found".ToLowerInvariant())"
+    displayName: 'Look for .npmrc'
+
+  - task: npmAuthenticate@0
+    displayName: 'Authenticate npm Feeds'
+    condition: and(succeeded(), eq(variables['npmrcFound'], 'true'))
+    inputs:
+      workingFile: '${{ parameters.workingDirectory }}/.npmrc'
+
+  - script: npm ci
+    displayName: 'Install Dependencies'
+    workingDirectory: ${{ parameters.workingDirectory }}

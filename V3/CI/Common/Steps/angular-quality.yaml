@@ -35,9 +35,7 @@ steps:
     inputs:
       version: ${{ parameters.nodeVersion }}
 
-  - script: npm ci
-    displayName: 'Install Dependencies'
-    workingDirectory: $(Build.SourcesDirectory)
+  - template: ./npm-install.yaml
 
   - script: npx ng build
     displayName: 'Angular Build (compile check)'
