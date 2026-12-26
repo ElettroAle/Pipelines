@@ -240,6 +240,8 @@ Describe 'Funzioni' {
         Get-Items 'range(1, 3)' | Should -Be @(1, 2)
         Get-Items 'regexall("\\d", "a1b2")' | Should -Be @('1', '2')
         Get-Items 'setsubtract([1, 2, 3], [2])' | Should -Be @(1, 3)
+        Get-Items 'setunion(["b", "a"], ["a", "c"])' | Should -Be @('b', 'a', 'c')
+        Get-Items 'setunion([], ["a"])' | Should -Be @('a')
         (Get-Items 'setproduct(["a"], [1, 2])')[1].Items | Should -Be @('a', 2)
         (Get-Value 'abspath("x")') | Should -Match '/x$'
     }
