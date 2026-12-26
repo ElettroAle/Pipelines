@@ -629,6 +629,7 @@ $TfFunctions = @{
     regex      = { param($a) $m = [regex]::Match($a[1], $a[0]); if (-not $m.Success) { throw [TfError]::new("regex senza corrispondenza") }; if ($m.Groups.Count -gt 1) { [TfList]::new(@($m.Groups | Select-Object -Skip 1 | ForEach-Object Value)) } else { $m.Value } }
     regexall   = { param($a) [TfList]::new(@([regex]::Matches($a[1], $a[0]) | ForEach-Object Value)) }
     setproduct = { param($a) $out = [TfList]::new(); foreach ($x in $a[0].Items) { foreach ($y in $a[1].Items) { $out.Items.Add([TfList]::new(@($x, $y))) } }; $out }
+    setunion   = { param($a) & $TfFunctions.distinct (, (& $TfFunctions.concat $a)) }
     setsubtract = { param($a) [TfList]::new(@($a[0].Items | Where-Object { $i = $_; -not @($a[1].Items | Where-Object { Test-TfEqual $_ $i }).Count })) }
     sensitive  = { param($a) $a[0] }
     nonsensitive = { param($a) $a[0] }
