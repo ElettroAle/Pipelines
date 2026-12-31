@@ -74,6 +74,13 @@ Describe "Foundry — risposta e opzioni" {
 
     BeforeEach { Reset-ModelEndpoint $Stub @(New-CompletionResponse) }
 
+    It "Il contesto condiviso precede la domanda nel messaggio dell'utente" {
+        Invoke-LanguageModel (New-Client) 'istruzioni' 'domanda' $Schema 'style_findings' 'contesto condiviso' | Out-Null
+        $messages = (Get-ModelEndpointRequests $Stub)[0].Body.messages
+        $messages[0].content | Should -Be 'istruzioni'
+        $messages[1].content | Should -Be "contesto condiviso`n`ndomanda"
+    }
+
     It "Restituisce la risposta letta e i token usati" {
         $result = Invoke-Model
         $result.Response.ok | Should -BeTrue

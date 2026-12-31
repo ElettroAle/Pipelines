@@ -128,6 +128,35 @@ Describe "Anthropic — richiesta" {
     }
 }
 
+Describe "Anthropic — contesto condiviso in cache" {
+
+    BeforeAll {
+        $env:ANTHROPIC_API_KEY = 'chiave-di-prova'
+        Reset-Messages @(New-MessageResponse)
+        Invoke-LanguageModel (New-Client) 'istruzioni' 'domanda' $Schema 'diagram_flows_repair' 'contesto condiviso' | Out-Null
+        $request = (Get-ModelEndpointRequests $Stub)[0]
+        $blocks = @($request.Body.messages[0].content)
+    }
+
+    It "Il contesto condiviso apre il messaggio dell'utente come blocco marcato per la cache" {
+        $blocks[0].type | Should -Be 'text'
+        $blocks[0].text | Should -Be 'contesto condiviso'
+        $blocks[0].cache_control.type | Should -Be 'ephemeral'
+    }
+
+    It "La domanda segue il contesto in un blocco suo, fuori dalla cache" {
+        $blocks.Count | Should -Be 2
+        $blocks[1].type | Should -Be 'text'
+        $blocks[1].text | Should -Be 'domanda'
+        $blocks[1].PSObject.Properties.Name | Should -Not -Contain 'cache_control'
+    }
+
+    It "Le istruzioni restano il system e nessuna cache si chiede per tutta la richiesta" {
+        $request.Body.system | Should -Be 'istruzioni'
+        $request.Body.PSObject.Properties.Name | Should -Not -Contain 'cache_control'
+    }
+}
+
 Describe "Anthropic — opzioni" {
 
     BeforeEach {

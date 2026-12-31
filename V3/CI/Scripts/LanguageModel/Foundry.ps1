@@ -18,19 +18,20 @@ function Get-FoundryAccessToken($Client) {
     return $token
 }
 
-function New-FoundryBody($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName) {
+function New-FoundryBody($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName, [string]$Context) {
     $body = [ordered]@{ model = $Client.Model }
     if ($Client.ReasoningEffort) { $body.reasoning_effort = $Client.ReasoningEffort }
-    $body.messages = @(@{ role = 'system'; content = $System }, @{ role = 'user'; content = $User })
+    $question = if ($Context) { "$Context`n`n$User" } else { $User }
+    $body.messages = @(@{ role = 'system'; content = $System }, @{ role = 'user'; content = $question })
     $body.response_format = @{ type = 'json_schema'; json_schema = @{ name = $SchemaName; strict = $true; schema = $Schema } }
     if ($Client.SeedSupported) { $body.seed = [int]$Client.Seed }
     return $body | ConvertTo-Json -Depth 30
 }
 
-function Invoke-FoundryLanguageModel($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName) {
+function Invoke-FoundryLanguageModel($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName, [string]$Context) {
     if (-not $Client.Token) { $Client.Token = Get-FoundryAccessToken $Client }
     for ($attempt = 1; ; $attempt++) {
-        $body = New-FoundryBody $Client $System $User $Schema $SchemaName
+        $body = New-FoundryBody $Client $System $User $Schema $SchemaName $Context
         try {
             $response = Invoke-RestMethod -Method Post -Uri "$($Client.Endpoint)/openai/v1/chat/completions" -Body ([Text.Encoding]::UTF8.GetBytes($body)) `
                 -ContentType 'application/json; charset=utf-8' -Headers @{ Authorization = "Bearer $($Client.Token)" } -TimeoutSec $Client.TimeoutSeconds
