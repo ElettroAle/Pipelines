@@ -4,6 +4,8 @@
 # request-<n>.json con metodo, percorso, intestazioni e corpo; la risposta e' la voce n di responses.json
 # (l'ultima si ripete), con status, headers, body e delay in secondi prima della risposta. Un percorso di
 # routes.json risponde sempre con la sua voce e la richiesta resta in routed-<n>.json, fuori dal conteggio.
+# Una voce di matched.json risponde alla richiesta il cui corpo corrisponde alla sua espressione (match),
+# la prima che corrisponde, prima delle risposte in sequenza: la richiesta resta nel conteggio.
 # La cartella di stato si azzera fra un test e l'altro con Reset-ModelEndpoint. Il listener parte in un
 # thread: Start-ModelEndpoint torna solo quando ascolta, altrimenti la prima richiesta di un test puo'
 # arrivare prima e trovare la porta chiusa.
@@ -42,8 +44,13 @@ function Start-ModelEndpoint {
             else {
                 $count = @(Get-ChildItem $State -Filter 'request-*.json').Count + 1
                 [IO.File]::WriteAllText((Join-Path $State "request-$count.json"), ($request | ConvertTo-Json -Depth 5))
-                $responses = @(Get-Content -Raw (Join-Path $State 'responses.json') | ConvertFrom-Json)
-                $response = $responses[[math]::Min($count, $responses.Count) - 1]
+                $matchedFile = Join-Path $State 'matched.json'
+                $matched = if (Test-Path $matchedFile) { @(Get-Content -Raw $matchedFile | ConvertFrom-Json) } else { @() }
+                $response = @($matched | Where-Object { $_ -and $body -match $_.match } | Select-Object -First 1 | ForEach-Object response)[0]
+                if (-not $response) {
+                    $responses = @(Get-Content -Raw (Join-Path $State 'responses.json') | ConvertFrom-Json)
+                    $response = $responses[[math]::Min($count, $responses.Count) - 1]
+                }
             }
             if ($response.delay) { Start-Sleep -Seconds $response.delay }
             $payload = if ($response.body -is [string]) { $response.body } else { $response.body | ConvertTo-Json -Depth 20 -Compress }
@@ -72,11 +79,12 @@ function Stop-ModelEndpoint($Stub) {
     Remove-Item -Recurse -Force $Stub.State -ErrorAction SilentlyContinue
 }
 
-function Reset-ModelEndpoint($Stub, [object[]]$Responses, [hashtable]$Routes = @{}) {
+function Reset-ModelEndpoint($Stub, [object[]]$Responses, [hashtable]$Routes = @{}, [object[]]$Matched = @()) {
     Get-ChildItem $Stub.State -Filter 'request-*.json' | Remove-Item -Force
     Get-ChildItem $Stub.State -Filter 'routed-*.json' | Remove-Item -Force
     [IO.File]::WriteAllText((Join-Path $Stub.State 'responses.json'), (ConvertTo-Json -InputObject @($Responses) -Depth 20))
     [IO.File]::WriteAllText((Join-Path $Stub.State 'routes.json'), (ConvertTo-Json -InputObject $Routes -Depth 20))
+    [IO.File]::WriteAllText((Join-Path $Stub.State 'matched.json'), (ConvertTo-Json -InputObject @($Matched) -Depth 20))
 }
 
 function Get-ModelEndpointRequests($Stub, [switch]$Routed) {

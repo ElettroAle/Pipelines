@@ -31,6 +31,8 @@ function New-LanguageModel([string]$Provider, [string]$Endpoint, [string]$Model,
 }
 
 # Restituisce la risposta letta secondo lo schema e i token usati: @{ Response; Usage = @{ Input; Output } }.
-function Invoke-LanguageModel($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName) {
-    return & "Invoke-$($LanguageModelProviders[$Client.Provider])LanguageModel" $Client $System $User $Schema $SchemaName
+# Context e' il testo che piu' richieste ripetono identico prima della domanda: il modulo che sa tenerlo in cache
+# glielo chiede, gli altri lo mandano davanti alla domanda.
+function Invoke-LanguageModel($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName, [string]$Context) {
+    return & "Invoke-$($LanguageModelProviders[$Client.Provider])LanguageModel" $Client $System $User $Schema $SchemaName $Context
 }

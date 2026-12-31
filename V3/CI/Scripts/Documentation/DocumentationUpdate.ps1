@@ -2,12 +2,13 @@
 
 # Aggiornamento della documentazione nella run del documento (Update-Documentation.ps1). Il cambiamento e' la
 # differenza delle cartelle osservate fra il ramo di base del documento e il checkout, dove i passi precedenti della
-# run hanno scritto modello e decisioni. Il modello linguistico riscrive i documenti che il cambiamento tocca; le
-# verifiche della documentazione giudicano ogni stesura, e una stesura che porta rilievi nuovi torna al modello con i
-# motivi dello scarto. Il testo registra l'impronta del cambiamento che ha documentato: se il documento del ramo di
-# destinazione porta la stessa impronta, il passo ne riprende il testo senza chiamare il modello, cosi' il lavoro
-# pagato non si ripaga. Il passo non apre PR: la PR della run porta i documenti. Un rifiuto a ogni stesura fa fallire
-# il passo con i motivi dell'ultima stesura e non si salva, cosi' la run successiva ritenta lo stesso cambiamento.
+# run hanno scritto modello e decisioni. Il modello linguistico risponde prima con il piano dei documenti da cambiare,
+# poi con il testo di un documento per risposta: il testo di tutti i documenti in una risposta sola supera il massimo
+# di uscita del modello quando il cambiamento ne tocca molti. Piano e documenti scritti vanno subito sul ramo delle
+# stesure con l'impronta del cambiamento, cosi' una run interrotta riprende dai documenti mancanti e il lavoro pagato
+# non si ripaga. Le verifiche della documentazione giudicano i documenti scritti, e un rilievo nuovo rimanda al modello
+# solo i documenti che cita. Il passo non apre PR: la PR della run porta i documenti. Un rifiuto a ogni stesura fa
+# fallire il passo con i motivi dell'ultima stesura, e la run successiva riscrive i documenti scartati.
 
 . "$PSScriptRoot/../LanguageModel/LanguageModel.ps1"
 . "$PSScriptRoot/../Common/DocumentLanguage.ps1"
@@ -23,7 +24,7 @@ $UpdateInstructions = @'
 Aggiorni la documentazione di architettura dopo un cambiamento arrivato nel ramo principale. Il messaggio
 riporta il cambiamento (i commit con le differenze delle decisioni e del modello del sistema), l'indice
 delle decisioni, e i documenti che puoi riscrivere, ognuno con il suo percorso: le sezioni del documento,
-le guide e le decisioni che il cambiamento tocca o che descrivono il codice.
+le guide e le decisioni che il cambiamento tocca o che descrivono il codice, nel testo di partenza.
 
 Porta nel testo cio' che il cambiamento introduce:
 - una decisione nuova: la sezione che tratta il suo argomento spiega la scelta e rimanda alla decisione con
@@ -38,13 +39,19 @@ Porta nel testo cio' che il cambiamento introduce:
 Cambia solo cio' che il cambiamento richiede e segui la guida di stile. L'intestazione dei metadati di una
 decisione e la sua sezione delle versioni non si toccano: la versione la scrive la pipeline.
 
-Rispondi con:
-- documents: un elemento per ogni documento che cambi. path e' il percorso come nel messaggio; text e' il
-  testo intero nuovo del documento; note, solo per una decisione, dice in poche parole che cosa cambia, per
+Il lavoro si fa in due passi, e il messaggio dice quale.
+
+Con PIANO RICHIESTO rispondi con:
+- documents: un elemento per ogni documento da cambiare. path e' il percorso come nel messaggio; changes dice
+  che cosa cambia in quel documento; note, solo per una decisione, dice in poche parole che cosa cambia, per
   la voce della sua versione nuova; per gli altri documenti note e' vuota.
-- summary: che cosa hai aggiornato e perche', in poche frasi.
+- summary: che cosa aggiorni e perche', in poche frasi.
 Se il cambiamento non chiede di cambiare nulla, documents e' vuoto.
-Se il messaggio riporta una stesura scartata, la nuova stesura evita i motivi dello scarto.
+
+Con DOCUMENTO DA SCRIVERE rispondi con text, il testo intero nuovo di quel solo documento, come dice il piano e
+coerente con i testi gia' scritti degli altri documenti.
+
+Se il messaggio riporta un piano o una stesura scartati, la risposta nuova evita i motivi dello scarto.
 '@
 
 function Split-List([string]$Value) {
@@ -147,9 +154,19 @@ function Get-Change($Settings) {
     return @{ Files = $files; Text = $text; Fingerprint = Get-ContentFingerprint $text; Subjects = $files }
 }
 
-# Un rifiuto salvato da una run precedente non si riprende: il cambiamento si ritenta con una stesura nuova.
+# Un rifiuto salvato da una run precedente non si riprende: il cambiamento si ritenta con una stesura nuova. Una voce
+# parziale porta il piano e i documenti gia' scritti di una run interrotta.
+$PartialStatus = 'partial'
+
 function Test-ResumableRecord($Record) {
     return "$($Record.status)" -ne 'rejected'
+}
+
+function New-RecordedChange([string]$Reference, [string]$Source, $Record) {
+    return @{
+        Reference = $Reference; Source = $Source; Change = "$($Record.change)"; Status = "$($Record.status)"
+        Documents = @($Record.documents | Where-Object { $_ }); Plan = @($Record.plan | Where-Object { $_ }); Summary = "$($Record.summary)"
+    }
 }
 
 function Read-DocumentedChange($Settings) {
@@ -162,7 +179,7 @@ function Read-DocumentedChange($Settings) {
     if (-not $found) { return $null }
     $record = (Invoke-UpdateGit show $object) -join "`n" | ConvertFrom-Json
     if (-not (Test-ResumableRecord $record)) { return $null }
-    return @{ Reference = $target; Source = "da $($Settings.TargetBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
+    return New-RecordedChange $target "da $($Settings.TargetBranch)" $record
 }
 
 function Save-DocumentedChange($Settings, $Change, [string]$Status, [string[]]$Documents) {
@@ -194,14 +211,18 @@ function Read-StoredChange($Settings, $Change) {
     foreach ($folder in Get-StoredEntries $reference $Settings.TargetBranch) {
         $record = Read-StoredRecord $reference "$folder/$StoredRecord"
         if (-not $record -or "$($record.change)" -ne $Change.Fingerprint -or -not (Test-ResumableRecord $record)) { continue }
-        return @{ Reference = "${reference}:$folder"; Source = "dal ramo $($Settings.ChangesBranch)"; Change = "$($record.change)"; Status = "$($record.status)"; Documents = @($record.documents | Where-Object { $_ }) }
+        return New-RecordedChange "${reference}:$folder" "dal ramo $($Settings.ChangesBranch)" $record
     }
     return $null
 }
 
-function Save-StoredChange($Settings, $Change, [string]$Status, [string[]]$Documents) {
+function Save-StoredChange($Settings, $Change, [string]$Status, [string[]]$Documents, $Draft) {
     $folder = $Settings.TargetBranch
     $record = [ordered]@{ change = $Change.Fingerprint; status = $Status; documents = @($Documents) }
+    if ($Draft) {
+        $record.plan = @($Draft.Plan | ForEach-Object { [ordered]@{ path = $_.Path; changes = $_.Changes; note = $_.Note } })
+        $record.summary = $Draft.Summary
+    }
     $files = [ordered]@{ "$folder/$StoredRecord" = (ConvertTo-Json -InputObject $record -Depth 3) + "`n" }
     foreach ($document in $Documents) { $files["$folder/$document"] = Get-Item -LiteralPath (Get-FullPath $document) }
     $removed = @("^$([regex]::Escape($folder))/", $LegacyStoredEntry)
@@ -210,6 +231,11 @@ function Save-StoredChange($Settings, $Change, [string]$Status, [string[]]$Docum
         $script:UnsavedChange = "stesura non salvata sul ramo $($Settings.ChangesBranch): $($_.Exception.Message)"
         Write-Host "##vso[task.logissue type=warning]$script:UnsavedChange"
     }
+}
+
+# Il piano e i documenti scritti finora, salvati appena scritti: una run interrotta li riprende senza ripagarli.
+function Save-PartialChange($Settings, $Change, $Draft) {
+    Save-StoredChange $Settings $Change $PartialStatus @($Draft.Written) $Draft
 }
 
 function Save-ChangeOutcome($Settings, $Change, [string]$Status, [string[]]$Documents) {
@@ -340,19 +366,23 @@ function Get-Documents($Settings, $Change, $Decisions) {
     return $documents
 }
 
-function New-UpdateSchema {
-    $document = @{
+function New-PlanSchema {
+    $entry = @{
         type                 = 'object'
         additionalProperties = $false
-        required             = @('path', 'text', 'note')
-        properties           = @{ path = @{ type = 'string' }; text = @{ type = 'string' }; note = @{ type = 'string' } }
+        required             = @('path', 'changes', 'note')
+        properties           = @{ path = @{ type = 'string' }; changes = @{ type = 'string' }; note = @{ type = 'string' } }
     }
     return @{
         type                 = 'object'
         additionalProperties = $false
         required             = @('summary', 'documents')
-        properties           = @{ summary = @{ type = 'string' }; documents = @{ type = 'array'; items = $document } }
+        properties           = @{ summary = @{ type = 'string' }; documents = @{ type = 'array'; items = $entry } }
     }
+}
+
+function New-DocumentSchema {
+    return @{ type = 'object'; additionalProperties = $false; required = @('text'); properties = @{ text = @{ type = 'string' } } }
 }
 
 function Get-UpdateSystemMessage($Settings) {
@@ -360,14 +390,30 @@ function Get-UpdateSystemMessage($Settings) {
     return "$UpdateInstructions`nGUIDA DI STILE:`n$guide"
 }
 
-function Get-UpdateMessage($Change, $Origin, [string]$Index, $Documents, $Previous, [string[]]$Rejections) {
+# Il contesto e' lo stesso in ogni richiesta dello stesso cambiamento, cosi' il fornitore lo puo' tenere in cache: il
+# testo di partenza dei documenti, mai quello gia' riscritto.
+function Get-UpdateContext($Change, $Origin, [string]$Index, $Documents) {
+    $texts = @($Documents.Keys | ForEach-Object { "=== $_`n$($Documents[$_].Original)" }) -join "`n"
+    return @("CAMBIAMENTO`nOrigine: $($Origin.Label)`n$($Change.Text)", $Index, "DOCUMENTI`n$texts") -join "`n`n"
+}
+
+function Format-Rejection([string]$Heading, [string]$Previous, [string[]]$Reasons) {
+    return "$Heading`n$Previous`nMotivi dello scarto:`n$(($Reasons | ForEach-Object { "- $_" }) -join "`n")"
+}
+
+function Get-PlanMessage($Previous, [string[]]$Rejections) {
+    if (-not $Rejections) { return 'PIANO RICHIESTO' }
+    return "PIANO RICHIESTO`n`n$(Format-Rejection 'PIANO SCARTATO' ($Previous | ConvertTo-Json -Depth 10) $Rejections)"
+}
+
+function Get-DocumentMessage($Draft, $Documents, [string]$Path, $Rejected) {
     $parts = [Collections.Generic.List[string]]::new()
-    $parts.Add("CAMBIAMENTO`nOrigine: $($Origin.Label)`n$($Change.Text)")
-    $parts.Add($Index)
-    $parts.Add("DOCUMENTI`n$(@($Documents.Keys | ForEach-Object { "=== $_`n$($Documents[$_].Original)" }) -join "`n")")
-    if ($Rejections) {
-        $parts.Add("STESURA SCARTATA`n$($Previous | ConvertTo-Json -Depth 10)`nMotivi dello scarto:`n$(($Rejections | ForEach-Object { "- $_" }) -join "`n")")
-    }
+    $parts.Add("PIANO`n$(@($Draft.Plan | ForEach-Object { "- $($_.Path): $($_.Changes)" }) -join "`n")")
+    $written = @($Draft.Written | Where-Object { $_ -ne $Path })
+    if ($written) { $parts.Add("TESTI GIA' SCRITTI`n$(@($written | ForEach-Object { "=== $_`n$([IO.File]::ReadAllText($Documents[$_].Path))" }) -join "`n")") }
+    $entry = $Draft.Plan | Where-Object Path -EQ $Path | Select-Object -First 1
+    $parts.Add("DOCUMENTO DA SCRIVERE: $Path`nCosa cambia: $($entry.Changes)")
+    if ($Rejected) { $parts.Add((Format-Rejection 'STESURA SCARTATA' $Rejected.Text $Rejected.Reasons)) }
     return $parts -join "`n`n"
 }
 
@@ -376,22 +422,36 @@ function Write-Document($Document, [string]$Text) {
     [IO.File]::WriteAllText($Document.Path, ($Text -replace '\r?\n', $newline))
 }
 
-function Restore-Documents($Documents) {
-    foreach ($document in $Documents.Values) { [IO.File]::WriteAllText($document.Path, $document.Original) }
+function Restore-Document($Document) {
+    [IO.File]::WriteAllText($Document.Path, $Document.Original)
 }
 
-# Scrive la stesura nei file e restituisce i motivi per cui non si puo' scrivere.
-function Set-Draft($Documents, $Draft, $Origin) {
-    $rejections = [Collections.Generic.List[string]]::new()
-    foreach ($change in @($Draft.documents | Where-Object { $_ })) {
-        $document = $Documents["$($change.path)"]
-        if (-not $document) { $rejections.Add("documento fuori dall'aggiornamento: $($change.path)"); continue }
-        if (-not $document.IsDecision) { Write-Document $document $change.text; continue }
-        $versioned = Get-VersionedDecision $document.Original $change.text "$($change.note)" $Origin
-        if ($versioned -ne $document.Original -and -not "$($change.note)".Trim()) { $rejections.Add("decisione $($change.path) cambiata senza la nota della versione"); continue }
-        Write-Document $document $versioned
+function Restore-Documents($Documents) {
+    foreach ($document in $Documents.Values) { Restore-Document $document }
+}
+
+# La versione di una decisione si calcola sempre sul testo di partenza: una riscrittura dopo un rilievo non la
+# incrementa una seconda volta.
+function Set-DocumentText($Document, $Entry, [string]$Text, $Origin) {
+    if ($Document.IsDecision) { $Text = Get-VersionedDecision $Document.Original $Text $Entry.Note $Origin }
+    Write-Document $Document $Text
+}
+
+function ConvertTo-Plan([object[]]$Entries) {
+    $plan = [ordered]@{}
+    foreach ($entry in @($Entries | Where-Object { $_ })) {
+        $path = "$($entry.path)"
+        if (-not $plan.Contains($path)) { $plan[$path] = [pscustomobject]@{ Path = $path; Changes = "$($entry.changes)"; Note = "$($entry.note)" } }
     }
-    return @($rejections)
+    return @($plan.Values)
+}
+
+function Test-Plan($Documents, [object[]]$Plan) {
+    foreach ($entry in $Plan) {
+        $document = $Documents[$entry.Path]
+        if (-not $document) { "documento fuori dall'aggiornamento: $($entry.Path)"; continue }
+        if ($document.IsDecision -and -not $entry.Note.Trim()) { "decisione $($entry.Path) da cambiare senza la nota della versione" }
+    }
 }
 
 function Get-ErrorIssues([object[]]$Output) {
@@ -420,26 +480,107 @@ function Get-VerificationIssues($Settings) {
     }
 }
 
-# Le stesure si scrivono nei file e passano dalle verifiche: una stesura che porta rilievi che prima non
-# c'erano torna com'era e i motivi vanno al modello con la stesura successiva.
-function Write-Update($Settings, $Client, $Change, $Origin, $Documents, [string]$Index) {
-    $system = Get-UpdateSystemMessage $Settings
-    $before = @(Get-VerificationIssues $Settings)
+# Le verifiche nominano un documento all'inizio del rilievo, con il suo titolo o il nome della decisione, oppure
+# dentro il rilievo con il nome del file; un rilievo che non ne nomina nessuno vale per tutti i documenti del piano.
+function Get-DocumentScopes($Document) {
+    $titles = foreach ($text in $Document.Original, [IO.File]::ReadAllText($Document.Path)) {
+        if ((Split-Decision $text).Body -match '(?m)^#\s+(.+?)\s*$') { $Matches[1] }
+    }
+    return @([IO.Path]::GetFileNameWithoutExtension($Document.Path)) + @($titles)
+}
+
+function Get-CitedPaths([string]$Issue, $Documents, [string[]]$Paths) {
+    $scoped = @($Paths | Where-Object { Get-DocumentScopes $Documents[$_] | Where-Object { $Issue.StartsWith("${_}:") } })
+    if ($scoped) { return $scoped }
+    $named = @($Paths | Where-Object { $Issue.Contains([IO.Path]::GetFileName($_)) })
+    if ($named) { return $named }
+    return $Paths
+}
+
+# Restituisce, per ogni documento citato dai rilievi, il testo scartato e i motivi, nell'ordine del piano.
+function Get-RejectedDocuments([string[]]$Issues, $Documents, [string[]]$Paths) {
+    $reasons = @{}
+    foreach ($issue in $Issues) {
+        foreach ($path in Get-CitedPaths $issue $Documents $Paths) {
+            if (-not $reasons.Contains($path)) { $reasons[$path] = [Collections.Generic.List[string]]::new() }
+            $reasons[$path].Add($issue)
+        }
+    }
+    $rejected = [ordered]@{}
+    foreach ($path in $Paths | Where-Object { $reasons.Contains($_) }) {
+        $rejected[$path] = @{ Text = [IO.File]::ReadAllText($Documents[$path].Path); Reasons = @($reasons[$path]) }
+    }
+    return $rejected
+}
+
+function Request-Plan($Settings, $Client, [string]$System, [string]$Context, $Documents) {
     $previous = $null
     $rejections = @()
-    for ($draft = 1; $draft -le $Settings.MaxDrafts; $draft++) {
-        try { $answer = Invoke-LanguageModel $Client $system (Get-UpdateMessage $Change $Origin $Index $Documents $previous $rejections) (New-UpdateSchema) 'documentation_update' }
+    for ($attempt = 1; $attempt -le $Settings.MaxDrafts; $attempt++) {
+        try { $answer = Invoke-LanguageModel $Client $System (Get-PlanMessage $previous $rejections) (New-PlanSchema) 'documentation_plan' $Context }
         catch { return @{ Status = 'unavailable'; Reason = $_.Exception.Message } }
-        $response = $answer.Response
-        if (-not @($response.documents | Where-Object { $_ }).Count) { return @{ Status = 'empty'; Summary = "$($response.summary)" } }
-        $rejections = @(Set-Draft $Documents $response $Origin)
-        if (-not $rejections) { $rejections = @(Get-VerificationIssues $Settings | Where-Object { $before -notcontains $_ }) }
-        if (-not $rejections) { return @{ Status = 'accepted'; Summary = "$($response.summary)" } }
-        Restore-Documents $Documents
-        Write-Host "Stesura $draft scartata: $($rejections -join '; ')"
-        $previous = $response
+        $plan = @(ConvertTo-Plan $answer.Response.documents)
+        $rejections = @(Test-Plan $Documents $plan)
+        if (-not $rejections) { return @{ Status = 'planned'; Plan = $plan; Summary = "$($answer.Response.summary)" } }
+        Write-Host "Piano $attempt scartato: $($rejections -join '; ')"
+        $previous = $answer.Response
     }
     return @{ Status = 'rejected'; Rejections = $rejections }
+}
+
+# Il piano di una run interrotta vale se nomina ancora solo documenti dell'aggiornamento.
+function Get-RecordedDraft($Recorded, $Documents) {
+    if (-not $Recorded -or $Recorded.Status -ne $PartialStatus) { return $null }
+    $plan = @(ConvertTo-Plan $Recorded.Plan)
+    if (-not $plan -or @(Test-Plan $Documents $plan)) { return $null }
+    $written = [Collections.Generic.List[string]]::new()
+    $Recorded.Documents | Where-Object { $plan.Path -contains $_ } | ForEach-Object { $written.Add($_) }
+    return @{ Plan = $plan; Summary = $Recorded.Summary; Written = $written }
+}
+
+# Ogni documento del piano si scrive con una risposta sua e si salva subito; poi le verifiche giudicano i documenti
+# scritti, e solo quelli citati da un rilievo che prima non c'era tornano com'erano e al modello con i motivi.
+function Write-Update($Settings, $Client, $Change, $Origin, $Documents, [string]$Index, $Recorded) {
+    $system = Get-UpdateSystemMessage $Settings
+    $context = Get-UpdateContext $Change $Origin $Index $Documents
+    $before = @(Get-VerificationIssues $Settings)
+    $draft = Get-RecordedDraft $Recorded $Documents
+    if ($draft) { Restore-DocumentedText @{ Reference = $Recorded.Reference; Documents = @($draft.Written) } }
+    else {
+        $planned = Request-Plan $Settings $Client $system $context $Documents
+        if ($planned.Status -ne 'planned') { return $planned }
+        if (-not $planned.Plan.Count) { return @{ Status = 'empty'; Summary = $planned.Summary } }
+        $draft = @{ Plan = $planned.Plan; Summary = $planned.Summary; Written = [Collections.Generic.List[string]]::new() }
+        Save-PartialChange $Settings $Change $draft
+    }
+    $paths = @($draft.Plan.Path)
+    $pending = @($paths | Where-Object { -not $draft.Written.Contains($_) })
+    $rejected = @{}
+    for ($round = 1; $round -le $Settings.MaxDrafts; $round++) {
+        foreach ($path in $pending) {
+            $entry = $draft.Plan | Where-Object Path -EQ $path | Select-Object -First 1
+            try { $answer = Invoke-LanguageModel $Client $system (Get-DocumentMessage $draft $Documents $path $rejected[$path]) (New-DocumentSchema) 'documentation_document' $context }
+            catch {
+                Restore-Documents $Documents
+                return @{ Status = 'unavailable'; Reason = $_.Exception.Message }
+            }
+            Set-DocumentText $Documents[$path] $entry "$($answer.Response.text)" $Origin
+            $draft.Written.Add($path)
+            Save-PartialChange $Settings $Change $draft
+        }
+        $issues = @(Get-VerificationIssues $Settings | Where-Object { $before -notcontains $_ })
+        if (-not $issues) { return @{ Status = 'accepted'; Summary = $draft.Summary } }
+        $rejected = Get-RejectedDocuments $issues $Documents $paths
+        foreach ($path in $rejected.Keys) {
+            Restore-Document $Documents[$path]
+            [void]$draft.Written.Remove($path)
+        }
+        Save-PartialChange $Settings $Change $draft
+        Write-Host "Stesura $round scartata: $($issues -join '; ')"
+        $pending = @($rejected.Keys)
+    }
+    Restore-Documents $Documents
+    return @{ Status = 'rejected'; Rejections = $issues }
 }
 
 function Save-Description($Settings, [string]$Text) {
@@ -464,7 +605,7 @@ function Get-WrittenPaths($Documents) {
 
 function Complete-Update($Settings, $Result, $Origin, $Change, $Documents) {
     switch ($Result.Status) {
-        'unavailable' { return New-Outcome 'unavailable' "Modello non disponibile, la documentazione resta com'e' e la run successiva riprende lo stesso cambiamento: $($Result.Reason)" }
+        'unavailable' { return New-Outcome 'unavailable' "Modello non disponibile, la documentazione resta com'e' e la run successiva riprende lo stesso cambiamento dai documenti mancanti: $($Result.Reason)" }
         'empty' {
             Save-ChangeOutcome $Settings $Change 'unchanged' @()
             Save-Description $Settings (Format-Description "Nessun documento da cambiare. $($Result.Summary)".Trim() $Origin $Change)
@@ -476,7 +617,7 @@ function Complete-Update($Settings, $Result, $Origin, $Change, $Documents) {
             Save-Description $Settings (Format-Description $Result.Summary $Origin $Change)
             return New-Outcome 'updated' "Documentazione aggiornata: $($Result.Summary)" $written
         }
-        default { return New-Outcome 'rejected' "Aggiornamento respinto a ogni stesura, la documentazione non cambia e la run successiva ritenta lo stesso cambiamento: $($Result.Rejections -join '; ')" }
+        default { return New-Outcome 'rejected' "Aggiornamento respinto a ogni stesura, la documentazione non cambia e la run successiva riscrive i documenti scartati: $($Result.Rejections -join '; ')" }
     }
 }
 
@@ -493,15 +634,16 @@ function Invoke-DocumentationUpdate($Settings) {
     $change = Get-Change $Settings
     if (-not $change.Files) { return New-Outcome 'unchanged' "Nessun cambiamento da documentare rispetto a $($Settings.BaseBranch)" }
 
+    $script:UnsavedChange = ''
     $origin = Get-Origin $Settings
     $recorded = Read-StoredChange $Settings $change
     if (-not $recorded) { $recorded = Read-DocumentedChange $Settings }
-    if ($recorded -and $recorded.Change -eq $change.Fingerprint) { return Resume-Update $Settings $recorded $origin $change }
+    if (-not $recorded -or $recorded.Change -ne $change.Fingerprint) { $recorded = $null }
+    elseif ($recorded.Status -ne $PartialStatus) { return Resume-Update $Settings $recorded $origin $change }
     $client = New-LanguageModel $Settings.Provider $Settings.Endpoint $Settings.Model $Settings.ReasoningEffort -AccessToken $Settings.AccessToken -MaxTokens $Settings.MaxTokens -TimeoutSeconds $RequestTimeoutSeconds
     $decisions = Get-Decisions $Settings
     $documents = Get-Documents $Settings $change $decisions
-    $result = Write-Update $Settings $client $change $origin $documents (Format-DecisionIndex $decisions)
-    $script:UnsavedChange = ''
+    $result = Write-Update $Settings $client $change $origin $documents (Format-DecisionIndex $decisions) $recorded
     $outcome = Complete-Update $Settings $result $origin $change $documents
     if ($script:UnsavedChange) { $outcome.Message += " ($script:UnsavedChange)" }
     return $outcome

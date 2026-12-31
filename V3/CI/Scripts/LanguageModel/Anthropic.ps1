@@ -4,7 +4,9 @@
 # autenticata con la chiave in ANTHROPIC_API_KEY, con la risposta in output_config.format json_schema e
 # il livello di ragionamento in output_config.effort. Niente campionamento, seme o configurazione del
 # ragionamento: con la versione dell'API dichiarata i modelli li rifiutano. Un rifiuto o una risposta
-# troncata sono errori: nessun altro modello risponde al posto di quello scelto.
+# troncata sono errori: nessun altro modello risponde al posto di quello scelto. Il contesto condiviso fra piu'
+# richieste apre il messaggio dell'utente come blocco con cache_control: il punto di cache sta alla fine della parte
+# che resta identica, perche' la cache vale solo per un prefisso gia' scritto da una richiesta precedente.
 
 $AnthropicDefaultEndpoint = 'https://api.anthropic.com'
 $AnthropicApiVersion = '2026-10-21'
@@ -37,14 +39,22 @@ function Get-AnthropicModelMaxTokens($Client) {
     return [int]$model.max_tokens
 }
 
-function New-AnthropicRequest($Client, [string]$System, [string]$User, $Schema) {
+function Get-AnthropicUserContent([string]$User, [string]$Context) {
+    if (-not $Context) { return $User }
+    return @(
+        @{ type = 'text'; text = $Context; cache_control = @{ type = 'ephemeral' } }
+        @{ type = 'text'; text = $User }
+    )
+}
+
+function New-AnthropicRequest($Client, [string]$System, [string]$User, $Schema, [string]$Context) {
     $outputConfig = [ordered]@{ format = @{ type = 'json_schema'; schema = $Schema } }
     if ($Client.ReasoningEffort) { $outputConfig.effort = $Client.ReasoningEffort }
     return [ordered]@{
         model         = $Client.Model
         max_tokens    = $Client.MaxTokens
         system        = $System
-        messages      = @(@{ role = 'user'; content = $User })
+        messages      = @(@{ role = 'user'; content = Get-AnthropicUserContent $User $Context })
         output_config = $outputConfig
     }
 }
@@ -166,8 +176,8 @@ function Send-AnthropicRequest($Client, $Request) {
 
 # Una risposta lunga senza streaming puo' superare il tempo massimo della richiesta: la stessa richiesta si
 # ripete in streaming, che tiene viva la connessione mentre il modello scrive.
-function Invoke-AnthropicLanguageModel($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName) {
-    $request = New-AnthropicRequest $Client $System $User $Schema
+function Invoke-AnthropicLanguageModel($Client, [string]$System, [string]$User, $Schema, [string]$SchemaName, [string]$Context) {
+    $request = New-AnthropicRequest $Client $System $User $Schema $Context
     $reply = Send-AnthropicRequest $Client $request
     if ($reply.TimedOut) {
         $request.stream = $true

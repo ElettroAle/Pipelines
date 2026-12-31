@@ -39,6 +39,13 @@ Describe "LanguageModel — scelta del fornitore" {
         Should -Invoke Invoke-FoundryLanguageModel -Times 0 -Exactly
     }
 
+    It "Invoke-LanguageModel passa al modulo del fornitore il contesto condiviso" {
+        Mock Invoke-AnthropicLanguageModel { @{ Response = 'da Anthropic'; Usage = @{ Input = 1; Output = 2 } } }
+        $client = New-LanguageModel -Provider 'anthropic' -Model 'claude-sonnet-5-5' -MaxTokens 8000
+        Invoke-LanguageModel $client 'istruzioni' 'domanda' @{} 'schema' 'contesto' | Out-Null
+        Should -Invoke Invoke-AnthropicLanguageModel -Times 1 -Exactly -ParameterFilter { $User -eq 'domanda' -and $Context -eq 'contesto' }
+    }
+
     It "Il client conserva il tempo massimo di attesa di una risposta" {
         (New-LanguageModel -Endpoint 'https://foundry.example' -Model 'giudice' -TimeoutSeconds 900).TimeoutSeconds | Should -Be 900
     }
