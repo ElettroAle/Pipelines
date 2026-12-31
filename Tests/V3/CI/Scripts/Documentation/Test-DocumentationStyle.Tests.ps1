@@ -57,13 +57,14 @@ BeforeAll {
                 foreach ($unit in ($section | Where-Object { ($_.Marked -or $rule.everywhere) -and $_.Text.Contains($rule.match) })) {
                     $find = if ($rule.find) { $rule.find } else { $rule.match }
                     $target = $unit.Number
-                    $fix = @{ kind = 'none'; unit = $target; find = ''; text = '' }
+                    $edits = [Collections.Generic.List[object]]::new()
                     $replacement = if ($null -ne $rule.retryReplacement -and $user.Contains('CORREZIONI SCARTATE')) { $rule.retryReplacement } else { $rule.replacement }
-                    if ($null -ne $replacement) { $fix = @{ kind = 'replace'; unit = $target; find = $find; text = $replacement } }
-                    elseif ($rule.remove) { $fix = @{ kind = 'remove'; unit = $target; find = ''; text = '' } }
-                    elseif ($rule.insert) { $fix = @{ kind = 'insert'; unit = $target; find = ''; text = $rule.insert } }
-                    elseif ($rule.glossaryInsert) { $fix = @{ kind = 'insert'; unit = $glossary[0].Number; find = ''; text = $rule.glossaryInsert } }
-                    $verdict[$rule.rule].Add(@{ unit = $unit.Number; excerpt = $rule.match; explanation = 'viola la regola'; fix = $fix })
+                    if ($null -ne $replacement) { $edits.Add(@{ kind = 'replace'; unit = $target; find = $find; text = $replacement }) }
+                    elseif ($rule.remove) { $edits.Add(@{ kind = 'remove'; unit = $target; find = ''; text = '' }) }
+                    elseif ($rule.insert) { $edits.Add(@{ kind = 'insert'; unit = $target; find = ''; text = $rule.insert }) }
+                    if ($rule.glossaryInsert) { $edits.Add(@{ kind = 'insert'; unit = $glossary[0].Number; find = ''; text = $rule.glossaryInsert }) }
+                    if (-not $edits.Count) { $edits.Add(@{ kind = 'none'; unit = $target; find = ''; text = '' }) }
+                    $verdict[$rule.rule].Add(@{ unit = $unit.Number; excerpt = $rule.match; explanation = 'viola la regola'; edits = @($edits) })
                 }
             }
             return @{ rules = @($verdict.Keys | ForEach-Object { @{ rule = $_; violations = @($verdict[$_]) } }) }
@@ -936,7 +937,7 @@ Describe "Test-DocumentationStyle — cosa si manda al modello" {
         $request.model | Should -Be 'giudice'
         $request.response_format.type | Should -Be 'json_schema'
         $request.response_format.json_schema.strict | Should -BeTrue
-        $request.response_format.json_schema.schema.properties.rules.items.properties.violations.items.required | Should -Be @('unit', 'excerpt', 'explanation', 'fix')
+        $request.response_format.json_schema.schema.properties.rules.items.properties.violations.items.required | Should -Be @('unit', 'excerpt', 'explanation', 'edits')
     }
 
     It "Le regole sono i titoli della parte Regole, non quelli degli esempi" {
@@ -1324,6 +1325,138 @@ Describe "Test-DocumentationStyle — correzioni" {
         $lines.Count | Should -Be 4
         $lines[2] | Should -Be "Lungo $long 1."
         $lines[3] | Should -Be "$long."
+    }
+}
+
+# Una regola sulle sigle chiede due modifiche in due unita': la spiegazione nell'unita' e la voce del glossario.
+Describe "Funzionalità: La correzione dello stile porta insieme tutte le modifiche di una violazione" {
+
+    BeforeAll {
+        $script:SlaEntry = '**SLA**: l''accordo sul livello del servizio.'
+        $script:SlaExplained = 'lo SLA (accordo sul livello del servizio)'
+        $script:WithSla = { param($d) Edit-Docs $d 'docs/architecture/02-vincoli.md' 'gira su Azure.' "gira su Azure.`n`nIl servizio rispetta lo SLA concordato." }
+    }
+
+    Context "Scenario: il modello propone in una risposta la spiegazione nell'unità e la voce del glossario" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(@{ match = 'SLA'; find = 'lo SLA'; rule = $Filler; replacement = $SlaExplained; glossaryInsert = $SlaEntry; until = '**SLA**' })
+            $repository = New-OriginRepository $WithSla
+            $res = Invoke-StyleCheck -Root $repository.Root -Mode 'enforce' -Environment $FixEnvironment
+            $vincoli = Get-FeatureFile $repository 'docs/architecture/02-vincoli.md'
+            $glossary = Get-FeatureFile $repository 'docs/architecture/03-glossario.md'
+        }
+
+        AfterAll { Remove-Repository $repository }
+
+        It "Allora l'unità resta con la spiegazione" {
+            $vincoli | Should -BeLike "*Il servizio rispetta $SlaExplained concordato.*" -Because ($res.Output)
+        }
+
+        It "E il glossario resta con la voce" {
+            $glossary | Should -Be "# Glossario`n`n$SlaEntry`n`n**Azure**: il cloud di Microsoft." -Because ($res.Output)
+        }
+
+        It "E la verifica passa" {
+            $res.ExitCode | Should -Be 0 -Because ($res.Output)
+        }
+    }
+
+    Context "Scenario: un'altra violazione della stessa regola nella stessa unità non annulla la voce del glossario" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(
+                @{ match = 'SLA'; rule = $Filler; glossaryInsert = $SlaEntry; until = '**SLA**' }
+                @{ match = 'l''RPO'; rule = $Filler })
+            $repository = New-OriginRepository { param($d) Edit-Docs $d 'docs/architecture/02-vincoli.md' 'gira su Azure.' "gira su Azure.`n`nIl servizio rispetta lo SLA e l'RPO concordati." }
+            $res = Invoke-StyleCheck -Root $repository.Root -Mode 'enforce' -Environment $FixEnvironment
+            $glossary = Get-FeatureFile $repository 'docs/architecture/03-glossario.md'
+        }
+
+        AfterAll { Remove-Repository $repository }
+
+        It "Allora il glossario resta con la voce aggiunta nel primo giro" {
+            $glossary | Should -Be "# Glossario`n`n$SlaEntry`n`n**Azure**: il cloud di Microsoft." -Because ($res.Output)
+        }
+
+        It "E resta soltanto il rilievo che il modello non corregge" {
+            $issues = @(Get-Issues $res.Output)
+            $issues | Where-Object { $_ -like "*«l'RPO»*" } | Should -Not -BeNullOrEmpty -Because ($res.Output)
+            $issues | Where-Object { $_ -like '*«SLA»*' } | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Scenario: una modifica non valida scarta tutta la violazione" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(@{ match = 'SLA'; find = 'testo assente'; rule = $Filler; replacement = $SlaExplained; glossaryInsert = $SlaEntry })
+            $repository = New-OriginRepository $WithSla
+            $res = Invoke-StyleCheck -Root $repository.Root -Mode 'enforce' -Environment (Get-FixEnvironment @{ STYLE_MAX_ROUNDS = '2' })
+            $vincoli = Get-FeatureFile $repository 'docs/architecture/02-vincoli.md'
+            $glossary = Get-FeatureFile $repository 'docs/architecture/03-glossario.md'
+        }
+
+        AfterAll { Remove-Repository $repository }
+
+        It "Allora il glossario non riceve la voce" {
+            $glossary | Should -Be "# Glossario`n`n**Azure**: il cloud di Microsoft." -Because ($res.Output)
+        }
+
+        It "E l'unità resta com'era" {
+            $vincoli | Should -BeLike '*Il servizio rispetta lo SLA concordato.*'
+        }
+
+        It "E il rilievo riporta il motivo della modifica scartata" {
+            Get-Issues $res.Output | Where-Object { $_ -like "*«SLA»*correzione scartata: ${Filler}: il tratto da correggere non compare una volta sola nell'unità*" } | Should -Not -BeNullOrEmpty -Because ($res.Output)
+        }
+    }
+
+    Context "Scenario: una correzione che non toglie la violazione si annulla tutta, glossario compreso" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(@{ match = 'SLA'; find = 'lo SLA'; rule = $Filler; replacement = $SlaExplained; glossaryInsert = $SlaEntry })
+            $repository = New-OriginRepository $WithSla
+            $res = Invoke-StyleCheck -Root $repository.Root -Mode 'enforce' -Environment (Get-FixEnvironment @{ STYLE_MAX_ROUNDS = '2' })
+            $vincoli = Get-FeatureFile $repository 'docs/architecture/02-vincoli.md'
+            $glossary = Get-FeatureFile $repository 'docs/architecture/03-glossario.md'
+        }
+
+        AfterAll { Remove-Repository $repository }
+
+        It "Allora l'unità torna com'era" {
+            $vincoli | Should -BeLike '*Il servizio rispetta lo SLA concordato.*' -Because ($res.Output)
+        }
+
+        It "E la voce del glossario si toglie" {
+            $glossary | Should -Be "# Glossario`n`n**Azure**: il cloud di Microsoft." -Because ($res.Output)
+        }
+
+        It "E il motivo nomina le modifiche annullate" {
+            Get-Issues $res.Output | Where-Object { $_ -like "*la correzione non toglie la violazione (annullate insieme: sostituzione nell'unità, voce del glossario)*" } | Should -Not -BeNullOrEmpty -Because ($res.Output)
+        }
+    }
+
+    Context "Scenario: due violazioni aggiungono la stessa voce del glossario" {
+        BeforeAll {
+            Reset-Stub
+            Set-StubRules @(
+                @{ match = 'lo SLA'; rule = $Filler; replacement = $SlaExplained; glossaryInsert = $SlaEntry; until = '**SLA**' }
+                @{ match = 'concordato'; rule = $SelfReference; replacement = 'stabilito'; glossaryInsert = $SlaEntry; until = '**SLA**' })
+            $repository = New-OriginRepository $WithSla
+            $res = Invoke-StyleCheck -Root $repository.Root -Mode 'enforce' -Environment $FixEnvironment
+            $vincoli = Get-FeatureFile $repository 'docs/architecture/02-vincoli.md'
+            $glossary = Get-FeatureFile $repository 'docs/architecture/03-glossario.md'
+        }
+
+        AfterAll { Remove-Repository $repository }
+
+        It "Allora la voce entra una volta sola" {
+            $glossary | Should -Be "# Glossario`n`n$SlaEntry`n`n**Azure**: il cloud di Microsoft." -Because ($res.Output)
+        }
+
+        It "E le modifiche nell'unità di entrambe le violazioni restano" {
+            $vincoli | Should -BeLike "*Il servizio rispetta $SlaExplained stabilito.*" -Because ($res.Output)
+        }
     }
 }
 
@@ -2077,6 +2210,37 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
         }
     }
 
+    Context "Scenario: la ripresa senza modello tiene la voce aggiunta al glossario" {
+        BeforeAll {
+            Reset-Stub
+            $entry = '**SLA**: l''accordo sul livello del servizio.'
+            $withSla = { param($d) Edit-Docs $d 'docs/architecture/02-vincoli.md' 'gira su Azure.' "gira su Azure.`n`nIl servizio rispetta lo SLA concordato." }
+            Set-StubRules @(@{ match = 'SLA'; rule = $Filler; glossaryInsert = $entry; until = '**SLA**' })
+            $repository = New-RunRepository $withSla
+            $first = Invoke-RunStyleCheck $repository
+            New-RunCheckout $repository $withSla
+            Reset-Stub
+            $again = Invoke-RunStyleCheck $repository
+            $glossary = [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/03-glossario.md'))
+        }
+
+        AfterAll { Remove-RunRepository $repository }
+
+        It "Dato il giudizio pagato che ha aggiunto la voce al glossario" {
+            $first.ExitCode | Should -Be 0 -Because $first.Output
+            (Invoke-Git -C $repository.Bare show 'style-judgements:staging/docs/architecture/02-vincoli.md.glossary/docs/architecture/03-glossario.md') -join "`n" | Should -BeLike "*$entry*"
+        }
+
+        It "Allora la run dopo non chiama il modello" {
+            @(Get-StubRequests).Count | Should -Be 0
+            $again.Output | Should -Match 'docs/architecture/02-vincoli\.md: giudizio ripreso senza modello'
+        }
+
+        It "E il glossario del checkout ha la voce" {
+            $glossary | Should -Be "# Glossario`n`n$entry`n`n**Azure**: il cloud di Microsoft.`n" -Because $again.Output
+        }
+    }
+
     # Gli scenari del requisito «Le verifiche della documentazione stanno sulla PR» che riguardano il ramo dei giudizi,
     # con il testo dei criteri di accettazione.
     Describe "Funzionalità: Le verifiche della documentazione stanno sulla PR" {
@@ -2166,6 +2330,422 @@ Describe "Funzionalità: Un documento, una run, una PR" {
             $template | Should -Match 'descriptionFile'
             $res.ExitCode | Should -Be 0 -Because 'i rilievi residui non fermano la run'
             Get-Issues $res.Output 'warning' | Where-Object { $_ -match 'gira su Azure in Italia' } | Should -Not -BeNullOrEmpty
+        }
+    }
+}
+
+Describe "Test-DocumentationStyle.ps1 — le modifiche di una violazione" {
+    BeforeAll {
+        . (Resolve-Path "$PSScriptRoot/../../../../../V3/CI/Scripts/Common/VerificationGate.ps1")
+        # Il mock e' un alias, che vince sulla funzione ridefinita dallo script: lo script si legge senza eseguirsi.
+        Mock Invoke-Verification { }
+        . $ScriptPath
+
+        $script:UnitRoot = Join-Path ([IO.Path]::GetTempPath()) "pester-style-unit-$(New-Guid)"
+        New-Item -ItemType Directory -Path $UnitRoot | Out-Null
+        $script:Section = "# Vincoli`n`nIl servizio rispetta lo SLA concordato.`n"
+        $script:GlossaryText = "# Glossario`n`n**Azure**: il cloud di Microsoft.`n"
+        $script:Entry = '**SLA**: l''accordo sul livello del servizio.'
+
+        function New-UnitDocument([string]$Path, [string]$Text) {
+            $file = Join-Path $UnitRoot $Path
+            New-Item -ItemType Directory -Force -Path (Split-Path $file) | Out-Null
+            [IO.File]::WriteAllText($file, $Text)
+            return Read-Document $file
+        }
+
+        # Il glossario continua la numerazione del documento, come nel messaggio al modello.
+        function New-UnitPair([string]$Text = $Section) {
+            $folder = "$(New-Guid)"
+            $document = New-UnitDocument "$folder/02-vincoli.md" $Text
+            $glossary = New-UnitDocument "$folder/03-glossario.md" $GlossaryText
+            [void](Update-Numbering $glossary (Update-Numbering $document 1))
+            return @{ Document = $document; Glossary = $glossary }
+        }
+
+        function New-UnitFinding([int]$Unit, [string]$Excerpt, [object[]]$Edits, [string]$Rule = 'Niente sigle') {
+            return [pscustomobject]@{ Rule = $Rule; Unit = $Unit; Excerpt = $Excerpt; Explanation = 'viola la regola'; Edits = @($Edits) }
+        }
+
+        function New-UnitEdit([string]$Kind, [int]$Unit, [string]$Find = '', [string]$Text = '') {
+            return [pscustomobject]@{ kind = $Kind; unit = $Unit; find = $Find; text = $Text }
+        }
+
+        function Get-DocumentText($Document) {
+            return @($Document.Segments | ForEach-Object { $_.Lines }) -join "`n"
+        }
+    }
+
+    AfterAll { Remove-Item -Recurse -Force $UnitRoot -ErrorAction SilentlyContinue }
+
+    Context "New-FindingsSchema" {
+        It "la correzione di una violazione e' un elenco di modifiche, e lo schema non cresce con il numero delle regole" {
+            $one = New-FindingsSchema @('A')
+            $many = New-FindingsSchema @('A', 'B', 'C', 'D')
+            $violation = $one.properties.rules.items.properties.violations.items
+            $violation.required | Should -Be @('unit', 'excerpt', 'explanation', 'edits')
+            $violation.properties.edits.type | Should -Be 'array'
+            $violation.properties.edits.items.required | Should -Be @('kind', 'unit', 'find', 'text')
+            $violation.properties.edits.items.properties.kind.enum | Should -Be @('replace', 'insert', 'remove', 'none')
+            $one.properties.rules.items.properties.rule.enum = @()
+            $many.properties.rules.items.properties.rule.enum = @()
+            (ConvertTo-Json $one -Depth 20 -Compress) | Should -Be (ConvertTo-Json $many -Depth 20 -Compress)
+        }
+    }
+
+    Context "Invoke-Judge" {
+        It "ogni rilievo porta tutte le modifiche della sua violazione" {
+            Mock Invoke-LanguageModel {
+                $response = '{"rules":[{"rule":"Niente sigle","violations":[{"unit":2,"excerpt":"SLA","explanation":"sigla","edits":[{"kind":"replace","unit":2,"find":"lo SLA","text":"lo SLA (accordo)"},{"kind":"insert","unit":3,"find":"","text":"**SLA**: accordo."}]}]}]}'
+                @{ Response = ($response | ConvertFrom-Json); Usage = @{ Input = 1; Output = 1 }; StopReason = 'end_turn' }
+            }
+            $findings = @(Invoke-Judge @{ Rules = @('Niente sigle'); System = ''; Schema = @{} } 'messaggio')
+            $findings.Count | Should -Be 1
+            @($findings[0].Edits | ForEach-Object kind) | Should -Be @('replace', 'insert')
+        }
+    }
+
+    Context "Invoke-Corrections" {
+        It "applica insieme la sostituzione nell'unità e la voce del glossario, in una sola correzione" {
+            $pair = New-UnitPair
+            $finding = New-UnitFinding 2 'SLA' @((New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'), (New-UnitEdit 'insert' 3 '' $Entry))
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($finding)
+            @($result.Applied).Count | Should -Be 1
+            @($result.Rejected).Count | Should -Be 0
+            Get-DocumentText $pair.Document | Should -Be "# Vincoli`n`nIl servizio rispetta lo SLA (accordo) concordato."
+            Get-DocumentText $pair.Glossary | Should -Be "# Glossario`n`n$Entry`n`n**Azure**: il cloud di Microsoft."
+            $result.Applied[0].Unit.Marked | Should -BeTrue
+        }
+
+        It "una modifica non valida scarta tutta la violazione" {
+            $pair = New-UnitPair
+            $finding = New-UnitFinding 2 'SLA' @((New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'), (New-UnitEdit 'insert' 3 '' "**SLA**: accordo`nsu due righe."))
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($finding)
+            @($result.Applied).Count | Should -Be 0
+            $result.Rejected[0].Reason | Should -Be 'la correzione cambia la struttura del testo'
+            Get-DocumentText $pair.Document | Should -Be $Section.TrimEnd("`n")
+            Get-DocumentText $pair.Glossary | Should -Be $GlossaryText.TrimEnd("`n")
+        }
+
+        It "una violazione scartata libera la voce del glossario che aveva aggiunto" {
+            $pair = New-UnitPair
+            $broken = New-UnitFinding 2 'SLA' @((New-UnitEdit 'insert' 3 '' $Entry), (New-UnitEdit 'replace' 2 'testo assente' 'altro'))
+            $other = New-UnitFinding 2 'concordato' @(New-UnitEdit 'insert' 3 '' $Entry) 'Altra regola'
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($broken, $other)
+            $result.Rejected[0].Reason | Should -Be 'il tratto da correggere non compare una volta sola nell''unità'
+            @($result.Applied).Count | Should -Be 1
+            Get-DocumentText $pair.Glossary | Should -Be "# Glossario`n`n$Entry`n`n**Azure**: il cloud di Microsoft."
+        }
+
+        It "la stessa voce del glossario entra una volta sola, e le altre modifiche di ogni violazione restano" {
+            $pair = New-UnitPair
+            $first = New-UnitFinding 2 'lo SLA' @((New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'), (New-UnitEdit 'insert' 3 '' $Entry))
+            $second = New-UnitFinding 2 'concordato' @((New-UnitEdit 'replace' 2 'concordato' 'stabilito'), (New-UnitEdit 'insert' 3 '' $Entry)) 'Altra regola'
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($first, $second)
+            @($result.Applied).Count | Should -Be 2
+            Get-DocumentText $pair.Document | Should -Be "# Vincoli`n`nIl servizio rispetta lo SLA (accordo) stabilito."
+            Get-DocumentText $pair.Glossary | Should -Be "# Glossario`n`n$Entry`n`n**Azure**: il cloud di Microsoft."
+        }
+
+        It "una violazione senza modifiche, o con modifiche di un tipo che non esiste, non propone una correzione" {
+            $pair = New-UnitPair
+            $none = New-UnitFinding 2 'SLA' @(New-UnitEdit 'none' 2)
+            $empty = New-UnitFinding 2 'SLA' @()
+            $unknown = New-UnitFinding 2 'SLA' @(New-UnitEdit 'rewrite' 2 'SLA' 'accordo')
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($none, $empty, $unknown)
+            @($result.Rejected | ForEach-Object Reason) | Should -Be @('il modello non propone una correzione', 'il modello non propone una correzione', 'il modello non propone una correzione')
+        }
+
+        It "una modifica che indica un'unità che non c'è scarta la violazione" {
+            $pair = New-UnitPair
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'SLA' @(New-UnitEdit 'insert' 99 '' $Entry))
+            $result.Rejected[0].Reason | Should -Be 'la correzione indica un''unità che il documento non ha'
+        }
+
+        It "un'unità che non si può togliere scarta anche la voce del glossario della stessa violazione" {
+            $pair = New-UnitPair "# Vincoli`n`n| Sistema | Ruolo |`n|---|---|`n| SLA | Dati |`n"
+            $finding = New-UnitFinding 4 'SLA' @((New-UnitEdit 'remove' 4), (New-UnitEdit 'insert' 5 '' $Entry))
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($finding)
+            $result.Rejected[0].Reason | Should -Be 'la correzione toglie l''unica riga della tabella'
+            Get-DocumentText $pair.Glossary | Should -Be $GlossaryText.TrimEnd("`n")
+        }
+
+        It "un'unità tolta porta con sé le altre modifiche della violazione, che non si verificano" {
+            $pair = New-UnitPair "# Vincoli`n`nIl servizio rispetta lo SLA concordato.`n`nQuesto paragrafo non serve.`n"
+            $finding = New-UnitFinding 3 'non serve' @((New-UnitEdit 'remove' 3), (New-UnitEdit 'insert' 4 '' $Entry))
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($finding)
+            @($result.Applied).Count | Should -Be 0
+            Get-DocumentText $pair.Document | Should -Be $Section.TrimEnd("`n")
+            Get-DocumentText $pair.Glossary | Should -Be "# Glossario`n`n$Entry`n`n**Azure**: il cloud di Microsoft."
+        }
+
+        It "una violazione il cui tratto e' gia' cambiato da un'altra torna tutta al giudizio del giro dopo" {
+            $pair = New-UnitPair
+            $earlier = New-UnitFinding 2 'lo SLA concordato' @(New-UnitEdit 'replace' 2 'lo SLA concordato' 'il livello concordato') 'Altra regola'
+            $later = New-UnitFinding 2 'SLA' @((New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'), (New-UnitEdit 'insert' 3 '' $Entry))
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @($earlier, $later)
+            @($result.Applied).Count | Should -Be 1
+            @($result.Rejected).Count | Should -Be 0
+            Get-DocumentText $pair.Glossary | Should -Be $GlossaryText.TrimEnd("`n")
+            (Get-Units $pair.Document)[1].Marked | Should -BeTrue
+        }
+    }
+
+    Context "Undo-Correction" {
+        BeforeAll {
+            $script:TitleRoot = Join-Path $UnitRoot "titoli-$(New-Guid)"
+            Push-Location (New-Item -ItemType Directory -Force -Path $TitleRoot)
+            try {
+                $script:TitleDocument = New-UnitDocument "$(Split-Path $TitleRoot -Leaf)/docs/architecture/01-regione.md" "# Regione`n`n## Regione C4`n`nI dati restano in Italia.`n"
+                $script:TitleGlossary = New-UnitDocument "$(Split-Path $TitleRoot -Leaf)/docs/architecture/03-glossario.md" $GlossaryText
+                $script:Referring = Join-Path $TitleRoot 'docs/architecture/02-vincoli.md'
+                [IO.File]::WriteAllText($Referring, "# Vincoli`n`nVedi la [regione](01-regione.md#regione-c4).`n")
+                [void](Update-Numbering $TitleGlossary (Update-Numbering $TitleDocument 1))
+                $finding = New-UnitFinding 2 'C4' @((New-UnitEdit 'replace' 2 'Regione C4' 'Regione del servizio'), (New-UnitEdit 'insert' 4 '' '**Regione**: la zona dei dati.'))
+                $script:TitleResult = Invoke-Corrections $TitleDocument $TitleGlossary @($finding)
+                $script:Corrected = @{ Document = Get-DocumentText $TitleDocument; Glossary = Get-DocumentText $TitleGlossary; Referring = [IO.File]::ReadAllText($Referring) }
+                Undo-Correction $TitleResult.Applied[0]
+            }
+            finally { Pop-Location }
+        }
+
+        It "la correzione applicata cambia il titolo, i suoi rimandi e il glossario, e ne nomina le modifiche" {
+            $Corrected.Document | Should -BeLike "*## Regione del servizio`n*"
+            $Corrected.Referring | Should -BeLike '*(01-regione.md#regione-del-servizio)*'
+            $Corrected.Glossary | Should -BeLike '*`*`*Regione`*`*: la zona dei dati.*'
+            @($TitleResult.Applied[0].Kinds) | Should -Be @('sostituzione nell''unità', 'rimandi al titolo', 'voce del glossario')
+        }
+
+        It "si annulla tutta: titolo, rimandi in un altro file e voce del glossario" {
+            Get-DocumentText $TitleDocument | Should -Be "# Regione`n`n## Regione C4`n`nI dati restano in Italia."
+            [IO.File]::ReadAllText($Referring) | Should -Be "# Vincoli`n`nVedi la [regione](01-regione.md#regione-c4).`n"
+            Get-DocumentText $TitleGlossary | Should -Be $GlossaryText.TrimEnd("`n")
+        }
+    }
+
+    Context "Test-StillViolated" {
+        It "una correzione che non scrive nell'unità si confronta con il tratto della violazione, non con la sola regola" {
+            $pair = New-UnitPair "# Vincoli`n`nIl servizio rispetta lo SLA e l'RPO concordati.`n"
+            $correction = (Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'SLA' @(New-UnitEdit 'insert' 3 '' $Entry))).Applied[0]
+            [void](Update-Numbering $pair.Document 1)
+            Test-StillViolated $correction @(New-UnitFinding 2 "l'RPO" @()) | Should -BeFalse
+            Test-StillViolated $correction @(New-UnitFinding 2 'lo SLA' @()) | Should -BeTrue
+            Test-StillViolated $correction @(New-UnitFinding 2 'SLA' @() 'Altra regola') | Should -BeFalse
+        }
+
+        It "una correzione che scrive nell'unità si confronta con il tratto scritto" {
+            $pair = New-UnitPair
+            $correction = (Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'SLA' @((New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'), (New-UnitEdit 'insert' 3 '' $Entry)))).Applied[0]
+            [void](Update-Numbering $pair.Document 1)
+            Test-StillViolated $correction @(New-UnitFinding 2 'SLA (accordo)' @()) | Should -BeTrue
+            Test-StillViolated $correction @(New-UnitFinding 2 'concordato' @()) | Should -BeFalse
+        }
+
+        It "un tratto della violazione che l'unità non contiene si confronta per testo" {
+            $pair = New-UnitPair
+            $correction = (Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'S.L.A.' @(New-UnitEdit 'insert' 3 '' $Entry))).Applied[0]
+            Test-StillViolated $correction @(New-UnitFinding 2 'S.L.A.' @()) | Should -BeTrue
+            Test-StillViolated $correction @(New-UnitFinding 2 'concordato' @()) | Should -BeFalse
+        }
+    }
+
+    Context "Undo-IneffectiveCorrections" {
+        It "annulla tutte le modifiche della correzione e il motivo le nomina" {
+            $pair = New-UnitPair
+            $applied = @((Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'SLA' @((New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'), (New-UnitEdit 'insert' 3 '' $Entry)))).Applied)
+            [void](Update-Numbering $pair.Document 1)
+            $rejections = @{}
+            Undo-IneffectiveCorrections $applied @(New-UnitFinding 2 'SLA' @()) $rejections
+            Get-DocumentText $pair.Document | Should -Be $Section.TrimEnd("`n")
+            Get-DocumentText $pair.Glossary | Should -Be $GlossaryText.TrimEnd("`n")
+            $rejections[$applied[0].Unit] | Should -Be @('Niente sigle: la correzione non toglie la violazione (annullate insieme: sostituzione nell''unità, voce del glossario)')
+        }
+    }
+
+    Context "Undo-Corrections" {
+        It "riporta al checkout anche il glossario in memoria" {
+            $root = Join-Path $UnitRoot "checkout-$(New-Guid)"
+            New-Item -ItemType Directory -Force -Path "$root/docs/architecture", "$root/docs/decisions" | Out-Null
+            [IO.File]::WriteAllText("$root/docs/architecture/03-glossario.md", $GlossaryText)
+            [IO.File]::WriteAllText("$root/docs/decisions/0001-decisione.md", "# Decisione`n")
+            Push-Location $root
+            try {
+                Invoke-Git init -q -b main | Out-Null
+                Invoke-Git config core.autocrlf false | Out-Null
+                Invoke-Git add -A | Out-Null
+                Invoke-Git commit -q -m base | Out-Null
+                $glossary = Read-Document "$root/docs/architecture/03-glossario.md"
+                [void](Update-Numbering $glossary 1)
+                [void](Add-Paragraph $glossary (Get-Units $glossary)[0] $Entry $false)
+                Save-Document $glossary
+                Undo-Corrections $glossary
+                [IO.File]::ReadAllText("$root/docs/architecture/03-glossario.md") | Should -Be $GlossaryText
+                Get-DocumentText $glossary | Should -Be $GlossaryText.TrimEnd("`n")
+                $glossary.Changed | Should -BeFalse
+            }
+            finally { Pop-Location }
+        }
+    }
+
+    Context "Save-RunProgress" {
+        BeforeAll {
+            $script:ProgressRoot = Join-Path $UnitRoot "progress-$(New-Guid)"
+            New-Item -ItemType Directory -Force -Path "$ProgressRoot/docs/architecture" | Out-Null
+            [IO.File]::WriteAllText("$ProgressRoot/docs/architecture/02-vincoli.md", $Section)
+            [IO.File]::WriteAllText("$ProgressRoot/docs/architecture/03-glossario.md", "# Glossario`n`n$Entry`n")
+        }
+
+        BeforeEach {
+            Mock Save-SideStoreFiles { $script:Saved = @{ Files = $Files; Removed = $Removed } }
+            $runTargetBranch = 'staging'
+            Push-Location $ProgressRoot
+            $previousDirectory = [Environment]::CurrentDirectory
+            [Environment]::CurrentDirectory = $ProgressRoot
+        }
+
+        AfterEach {
+            [Environment]::CurrentDirectory = $previousDirectory
+            Pop-Location
+        }
+
+        It "salva il glossario cambiato insieme al file giudicato, e la voce dopo lo sostituisce" {
+            Save-RunProgress @{ input = 'a'; output = 'b'; findings = @() } 'docs/architecture/02-vincoli.md' 'docs/architecture/03-glossario.md' $GlossaryText
+            @($Saved.Files.Keys) | Should -Be @('staging/docs/architecture/02-vincoli.md.json', 'staging/docs/architecture/02-vincoli.md', 'staging/docs/architecture/02-vincoli.md.glossary/docs/architecture/03-glossario.md')
+            $Saved.Files['staging/docs/architecture/02-vincoli.md.glossary/docs/architecture/03-glossario.md'].FullName | Should -Be (Get-Item 'docs/architecture/03-glossario.md').FullName
+            foreach ($path in $Saved.Files.Keys) { $path | Should -Match $Saved.Removed[0] }
+            'staging/docs/architecture/02-vincoli.md.bak' | Should -Not -Match $Saved.Removed[0]
+        }
+
+        It "non salva il glossario che il giudizio non ha cambiato" {
+            Save-RunProgress @{ input = 'a'; output = 'b'; findings = @() } 'docs/architecture/02-vincoli.md' 'docs/architecture/03-glossario.md' "# Glossario`n`n$Entry`n"
+            @($Saved.Files.Keys) | Should -Be @('staging/docs/architecture/02-vincoli.md.json', 'staging/docs/architecture/02-vincoli.md')
+        }
+    }
+
+    Context "Find-SharedJudgement" {
+        BeforeAll {
+            $script:SharedRoot = Join-Path $UnitRoot "shared-$(New-Guid)"
+            $script:Corrected = @{ Section = "# Vincoli`n`nIl servizio rispetta lo SLA (accordo) concordato.`n"; Glossary = "# Glossario`n`n$Entry`n`n**Azure**: il cloud di Microsoft.`n" }
+            $script:SharedProfile = @{ RulesKey = 'regole'; Reference = '' }
+        }
+
+        BeforeEach {
+            New-Item -ItemType Directory -Force -Path "$SharedRoot/docs/architecture" | Out-Null
+            [IO.File]::WriteAllText("$SharedRoot/docs/architecture/02-vincoli.md", $Section)
+            [IO.File]::WriteAllText("$SharedRoot/docs/architecture/03-glossario.md", $GlossaryText)
+            Push-Location $SharedRoot
+            # Lo script legge i file con percorsi relativi alla cartella del processo, come nella pipeline.
+            $previousDirectory = [Environment]::CurrentDirectory
+            [Environment]::CurrentDirectory = $SharedRoot
+            $stored = @{ 'staging/docs/architecture/02-vincoli.md' = $Corrected.Section; 'staging/docs/architecture/02-vincoli.md.glossary/docs/architecture/03-glossario.md' = $Corrected.Glossary }
+            Mock Get-SharedJudgementBranches { @('staging') }
+            Mock Test-SideStoreFile { $stored.ContainsKey($Path) }
+            Mock Restore-SideStoreFile { [IO.File]::WriteAllText($Path, $stored["$Folder/$Path"]) }
+        }
+
+        AfterEach {
+            [Environment]::CurrentDirectory = $previousDirectory
+            Pop-Location
+        }
+
+        It "riprende dal ramo dei giudizi il file corretto e il glossario cambiato insieme" {
+            $output = Get-TextFingerprint ((@($Corrected.Section, 'regole', '', $Corrected.Glossary) -join "`n`0`n"))
+            Mock Read-SharedJudgement { @{ input = 'ricevuto'; output = $output; findings = @() } }
+            $entry = Find-SharedJudgement @{ Reference = 'ref' } 'docs/architecture/02-vincoli.md' 'ricevuto' $SharedProfile 'docs/architecture/03-glossario.md'
+            $entry.output | Should -Be $output
+            [IO.File]::ReadAllText('docs/architecture/02-vincoli.md') | Should -Be $Corrected.Section
+            [IO.File]::ReadAllText('docs/architecture/03-glossario.md') | Should -Be $Corrected.Glossary
+        }
+
+        It "rimette file e glossario come erano se l'impronta ripresa non e' quella del giudizio" {
+            Mock Read-SharedJudgement { @{ input = 'ricevuto'; output = 'altra'; findings = @() } }
+            Find-SharedJudgement @{ Reference = 'ref' } 'docs/architecture/02-vincoli.md' 'ricevuto' $SharedProfile 'docs/architecture/03-glossario.md' | Should -BeNullOrEmpty
+            [IO.File]::ReadAllText('docs/architecture/02-vincoli.md') | Should -Be $Section
+            [IO.File]::ReadAllText('docs/architecture/03-glossario.md') | Should -Be $GlossaryText
+        }
+
+        It "senza un glossario salvato riprende il solo file" {
+            $stored.Remove('staging/docs/architecture/02-vincoli.md.glossary/docs/architecture/03-glossario.md')
+            $output = Get-TextFingerprint ((@($Corrected.Section, 'regole', '', $GlossaryText) -join "`n`0`n"))
+            Mock Read-SharedJudgement { @{ input = 'ricevuto'; output = $output; findings = @() } }
+            (Find-SharedJudgement @{ Reference = 'ref' } 'docs/architecture/02-vincoli.md' 'ricevuto' $SharedProfile 'docs/architecture/03-glossario.md').output | Should -Be $output
+            [IO.File]::ReadAllText('docs/architecture/03-glossario.md') | Should -Be $GlossaryText
+        }
+    }
+
+    Context "Invoke-Insertion e Test-StillViolated, casi di contorno" {
+        It "un paragrafo aggiunto al documento si nomina come tale e resta da giudicare" {
+            $pair = New-UnitPair
+            $result = Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'SLA' @(New-UnitEdit 'insert' 2 '' 'Lo SLA si misura ogni mese.'))
+            @($result.Applied[0].Kinds) | Should -Be @('paragrafo aggiunto')
+            (Get-Units $pair.Document)[2].Marked | Should -BeTrue
+        }
+
+        It "un tratto scritto che il giro dopo non ritrova, o un rilievo con un tratto che l'unità non ha, lasciano la correzione in violazione" {
+            $pair = New-UnitPair
+            $correction = (Invoke-Corrections $pair.Document $pair.Glossary @(New-UnitFinding 2 'SLA' @(New-UnitEdit 'replace' 2 'lo SLA' 'lo SLA (accordo)'))).Applied[0]
+            [void](Update-Numbering $pair.Document 1)
+            Test-StillViolated $correction @(New-UnitFinding 2 'tratto assente' @()) | Should -BeTrue
+            Set-UnitText $correction.Unit 'Il servizio rispetta un altro accordo.'
+            Test-StillViolated $correction @(New-UnitFinding 2 'accordo' @()) | Should -BeTrue
+        }
+    }
+
+    Context "Read-GlossaryText" {
+        It "senza glossario il testo e' vuoto" {
+            Read-GlossaryText '' | Should -Be ''
+            Read-GlossaryText (Join-Path $UnitRoot 'assente.md') | Should -Be ''
+        }
+    }
+
+    Context "Invoke-RunFileReview" {
+        BeforeAll {
+            $script:ReviewRoot = Join-Path $UnitRoot "review-$(New-Guid)"
+            New-Item -ItemType Directory -Force -Path "$ReviewRoot/docs/architecture" | Out-Null
+        }
+
+        BeforeEach {
+            [IO.File]::WriteAllText("$ReviewRoot/docs/architecture/02-vincoli.md", $Section)
+            [IO.File]::WriteAllText("$ReviewRoot/docs/architecture/03-glossario.md", $GlossaryText)
+            Push-Location $ReviewRoot
+            $previousDirectory = [Environment]::CurrentDirectory
+            [Environment]::CurrentDirectory = $ReviewRoot
+            Mock Invoke-SectionReview { [IO.File]::WriteAllText('docs/architecture/03-glossario.md', "# Glossario`n`n**SLA**: accordo.`n") }
+            Mock Save-RunCheckout { }
+            Mock Undo-Corrections { }
+            $review = @{ File = Get-Item 'docs/architecture/02-vincoli.md'; Profile = @{ RulesKey = 'regole'; Reference = '' } }
+            $fileContext = @{ Remaining = [Collections.Generic.List[object]]::new(); Glossary = 'glossario in memoria' }
+        }
+
+        AfterEach {
+            [Environment]::CurrentDirectory = $previousDirectory
+            Pop-Location
+        }
+
+        It "l'impronta dopo il giudizio comprende il glossario che il giudizio ha cambiato" {
+            Mock Test-Corrected { $false }
+            $entry = Invoke-RunFileReview $review @{} $fileContext 'docs/architecture/02-vincoli.md' 'docs/architecture/03-glossario.md'
+            $entry.input | Should -Be (Get-TextFingerprint ((@($Section, 'regole', '', $GlossaryText) -join "`n`0`n")))
+            $entry.output | Should -Be (Get-TextFingerprint ((@($Section, 'regole', '', "# Glossario`n`n**SLA**: accordo.`n") -join "`n`0`n")))
+        }
+
+        It "le correzioni che rompono i controlli oggettivi si scartano con il glossario in memoria" {
+            Mock Test-Corrected { $true }
+            Mock Test-ObjectiveChecks { 'controlli falliti' }
+            $entry = Invoke-RunFileReview $review @{} $fileContext 'docs/architecture/02-vincoli.md' 'docs/architecture/03-glossario.md'
+            Should -Invoke Undo-Corrections -Times 1 -ParameterFilter { $Glossary -eq 'glossario in memoria' }
+            $entry.findings | Should -Contain 'correzioni dello stile scartate: i controlli oggettivi falliscono sul testo corretto'
+        }
+    }
+
+    Context "Publish-FileJudgement" {
+        It "le correzioni che rompono i controlli oggettivi si scartano con il glossario in memoria" {
+            Mock Show-Corrections { $true }
+            Mock Test-ObjectiveChecks { 'controlli falliti' }
+            Mock Undo-Corrections { }
+            $published = Publish-FileJudgement $null 'docs/architecture/02-vincoli.md' @() @() 'glossario in memoria'
+            Should -Invoke Undo-Corrections -Times 1 -ParameterFilter { $Glossary -eq 'glossario in memoria' }
+            $published.Issue | Should -Be 'controlli falliti'
         }
     }
 }
