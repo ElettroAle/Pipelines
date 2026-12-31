@@ -82,23 +82,27 @@ una voce senza violazioni dice che nessuna unità segnata viola la regola. Lo st
 un secondo giudizio: ciò che non riporti ora resta nel documento.
 
 Per ogni violazione indichi il numero dell'unità, il tratto che viola la regola copiato alla
-lettera, il motivo in una frase e la correzione:
-- replace: find è un tratto dell'unità copiato alla lettera, che vi compare una volta sola; text lo
-  sostituisce. Se l'unità viola la stessa regola in più punti, ogni punto è una violazione a sé, con
-  la sua correzione.
-- insert: text è un paragrafo nuovo da aggiungere dopo l'unità indicata da fix.unit; find resta
-  vuoto. Una voce nuova del glossario si aggiunge dopo la voce del glossario che la precede in ordine
+lettera, il motivo in una frase e la correzione: l'elenco delle modifiche che, insieme, tolgono la
+violazione. Ogni modifica è di un tipo:
+- replace: find è un tratto dell'unità della violazione copiato alla lettera, che vi compare una
+  volta sola; text lo sostituisce. Se l'unità viola la stessa regola in più punti, ogni punto è una
+  violazione a sé, con la sua correzione.
+- insert: text è un paragrafo nuovo da aggiungere dopo l'unità indicata da unit; find resta vuoto.
+  Una voce nuova del glossario si aggiunge dopo la voce del glossario che la precede in ordine
   alfabetico, nella stessa forma delle altre voci.
 - remove: l'unità della violazione si toglie tutta, perché non dovrebbe esserci: una riga di tabella,
   una voce di elenco o un paragrafo; find e text restano vuoti.
 - none: la violazione non si corregge cambiando il testo; find e text restano vuoti.
+Se la regola chiede una modifica anche in un'altra unità, per esempio la voce del glossario di una
+sigla che l'unità spiega, quella modifica sta nella stessa violazione, accanto alla modifica
+dell'unità: le modifiche di una violazione si applicano e si annullano insieme.
 Il MODELLO DI RIFERIMENTO, se c'è, descrive il sistema: è contesto per le regole che lo citano, non si
 giudica e non si corregge. Una correzione non tocca diagrammi, blocchi di codice e commenti, non va a capo, rispetta tutte le
 regole della guida. Una violazione in un titolo si corregge con replace sul titolo stesso: i rimandi a
 quel titolo si aggiornano da soli. {TITOLI} Una violazione in un diagramma si corregge nel
 testo che lo spiega, oppure è none. Una correzione deve togliere la violazione dall'unità che la
-contiene: un paragrafo aggiunto altrove non la toglie. Se il messaggio riporta correzioni scartate nel
-giro precedente, la nuova correzione di quell'unità evita il motivo dello scarto.
+contiene. Se il messaggio riporta correzioni scartate nel giro precedente, la nuova correzione di
+quell'unità evita il motivo dello scarto.
 
 GUIDA DI STILE
 
@@ -418,6 +422,15 @@ function Save-Document($Document) {
     $Document.Changed = $false
 }
 
+# Il documento in memoria torna al testo del suo file, quando le correzioni sul file si scartano.
+function Reset-Document($Document) {
+    $saved = Read-Document $Document.Path
+    $Document.Segments = $saved.Segments
+    $Document.Newline = $saved.Newline
+    $Document.Trailing = $saved.Trailing
+    $Document.Changed = $false
+}
+
 function Update-Numbering($Document, [int]$First) {
     $line = 1
     $number = $First
@@ -493,26 +506,26 @@ function Set-InitialMarks($Document, $FileScope) {
 # grandezza con qualunque numero di regole, perche' l'API Anthropic rifiuta la grammatica di uno schema
 # con una proprieta' per regola. Che ogni regola abbia la sua voce lo verifica Invoke-Judge.
 function New-FindingsSchema([string[]]$Rules) {
-    $fix = @{
+    $edit = @{
         type                 = 'object'
         additionalProperties = $false
         required             = @('kind', 'unit', 'find', 'text')
         properties           = @{
             kind = @{ type = 'string'; enum = @('replace', 'insert', 'remove', 'none') }
-            unit = @{ type = 'integer'; description = 'L''unita'' a cui si applica la correzione: per insert quella dopo cui aggiungere il paragrafo' }
-            find = @{ type = 'string'; description = 'Il tratto dell''unita'' da sostituire, copiato alla lettera; vuoto per insert e none' }
-            text = @{ type = 'string'; description = 'Il testo corretto, o il paragrafo da aggiungere; vuoto per none' }
+            unit = @{ type = 'integer'; description = 'Per insert l''unita'' dopo cui aggiungere il paragrafo, anche nel glossario; per gli altri tipi l''unita'' della violazione' }
+            find = @{ type = 'string'; description = 'Il tratto dell''unita'' da sostituire, copiato alla lettera; vuoto per insert, remove e none' }
+            text = @{ type = 'string'; description = 'Il testo corretto, o il paragrafo da aggiungere; vuoto per remove e none' }
         }
     }
     $violation = @{
         type                 = 'object'
         additionalProperties = $false
-        required             = @('unit', 'excerpt', 'explanation', 'fix')
+        required             = @('unit', 'excerpt', 'explanation', 'edits')
         properties           = @{
             unit        = @{ type = 'integer'; description = 'Numero dell''unita'' segnata che viola la regola' }
             excerpt     = @{ type = 'string'; description = 'Il tratto che viola la regola, copiato alla lettera' }
             explanation = @{ type = 'string'; description = 'Perche'' il tratto viola la regola, in una frase' }
-            fix         = $fix
+            edits       = @{ type = 'array'; items = $edit; description = 'Le modifiche che insieme tolgono la violazione, comprese quelle che la regola chiede in un''altra unita'', come la voce del glossario' }
         }
     }
     $entry = @{
@@ -567,7 +580,7 @@ function Invoke-Judge($Context, [string]$User) {
         $entries = @(@($response.rules) | Where-Object { $_ -and $Context.Rules -ccontains "$($_.rule)" -and -not $judged.Contains("$($_.rule)") })
         foreach ($entry in $entries) {
             foreach ($item in @($entry.violations | Where-Object { $_ })) {
-                [pscustomobject]@{ Rule = "$($entry.rule)"; Unit = [int]$item.unit; Excerpt = $item.excerpt; Explanation = $item.explanation; Fix = $item.fix }
+                [pscustomobject]@{ Rule = "$($entry.rule)"; Unit = [int]$item.unit; Excerpt = $item.excerpt; Explanation = $item.explanation; Edits = @($item.edits | Where-Object { $_ }) }
             }
         }
         $entries | ForEach-Object { [void]$judged.Add("$($_.rule)") }
@@ -732,16 +745,16 @@ function Resolve-ReferenceTarget([string]$From, [string]$Target) {
     return [IO.Path]::GetFullPath((Join-Path (Split-Path $From) ([uri]::UnescapeDataString($Target))))
 }
 
+# Le modifiche di una correzione si annullano tutte, dall'ultima alla prima: i paragrafi aggiunti escono dal loro
+# documento, le unita' e i rimandi in memoria tornano alle righe di prima, i file riscritti al loro contenuto.
 function Undo-Correction($Correction) {
-    foreach ($segment in @($Correction.Inserted)) { if ($segment) { [void]$Correction.Document.Segments.Remove($segment) } }
-    if ($Correction.Lines) { $Correction.Unit.Lines = $Correction.Lines }
-    $Correction.Document.Changed = $true
-    $references = @($Correction.References)
-    [array]::Reverse($references)
-    foreach ($reference in $references) {
-        if ($reference.Path) { [IO.File]::WriteAllText($reference.Path, $reference.Content); continue }
-        $reference.Segment.Lines = $reference.Lines
-        $reference.Document.Changed = $true
+    $entries = @($Correction.Undo)
+    [array]::Reverse($entries)
+    foreach ($entry in $entries) {
+        if ($entry.Path) { [IO.File]::WriteAllText($entry.Path, $entry.Content); continue }
+        if ($entry.Inserted) { foreach ($segment in $entry.Inserted) { [void]$entry.Document.Segments.Remove($segment) } }
+        else { $entry.Segment.Lines = $entry.Lines }
+        $entry.Document.Changed = $true
     }
 }
 
@@ -757,33 +770,103 @@ function Find-UniqueOccurrence([string]$Text, [string]$Find) {
     return $null
 }
 
-function Invoke-Replacement($Target, $Finding, [hashtable]$Original, $Glossary, $Applied) {
+# Il tratto con i caratteri attorno con cui il giro dopo lo ritrova nell'unita'.
+function New-Span([string]$Text, [int]$Index, [int]$Length, [string]$Written) {
+    $end = $Index + $Length
+    $left = $Text.Substring([math]::Max(0, $Index - $CorrectionContextLength), [math]::Min($CorrectionContextLength, $Index))
+    $right = $Text.Substring($end, [math]::Min($CorrectionContextLength, $Text.Length - $end))
+    return @{ Left = $left; Written = $Written; Right = $right }
+}
+
+function New-Correction($Finding, $Target) {
+    return @{ Rule = $Finding.Rule; Unit = $Target.Segment; Excerpt = "$($Finding.Excerpt)"; Undo = [Collections.Generic.List[object]]::new(); Spans = [Collections.Generic.List[object]]::new(); Kinds = [Collections.Generic.List[string]]::new(); Deferred = $false }
+}
+
+function Invoke-Replacement($Target, $Edit, [hashtable]$Original, $Glossary, $Correction) {
     $segment = $Target.Segment
-    if ($Target.Glossary) { return 'la correzione cambia una voce del glossario' }
     if ($segment.Locked) { return 'la correzione tocca un titolo imposto dal modello del documento, un diagramma, un blocco di codice o un commento' }
-    $find = "$($Finding.Fix.find)"
+    $find = "$($Edit.find)"
     $before = Get-UnitText $segment
     if (-not $Original.ContainsKey($segment)) { $Original[$segment] = $before }
     $occurrence = Find-UniqueOccurrence $before $find
     if (-not $occurrence) {
         # Un'altra correzione ha gia' cambiato il tratto: l'unita' torna al giudizio nel giro dopo.
-        if (Find-UniqueOccurrence $Original[$segment] $find) { $segment.Marked = $true; return $null }
+        if (Find-UniqueOccurrence $Original[$segment] $find) { $Correction.Deferred = $true; return $null }
         return 'il tratto da correggere non compare una volta sola nell''unità'
     }
-    $written = "$($Finding.Fix.text)"
-    $end = $occurrence.Index + $occurrence.Length
-    $after = $before.Substring(0, $occurrence.Index) + $written + $before.Substring($end)
+    $written = "$($Edit.text)"
+    $after = $before.Substring(0, $occurrence.Index) + $written + $before.Substring($occurrence.Index + $occurrence.Length)
     $reason = Test-Correction $segment.Kind $before $after
     if ($reason) { return $reason }
-    $left = $before.Substring([math]::Max(0, $occurrence.Index - $CorrectionContextLength), [math]::Min($CorrectionContextLength, $occurrence.Index))
-    $right = $before.Substring($end, [math]::Min($CorrectionContextLength, $before.Length - $end))
-    $correction = @{ Rule = $Finding.Rule; Unit = $segment; Document = $Target.Document; Lines = $segment.Lines; References = @(); Left = $left; Written = $written; Right = $right }
+    $Correction.Undo.Add(@{ Document = $Target.Document; Segment = $segment; Lines = $segment.Lines })
+    $Correction.Spans.Add((New-Span $before $occurrence.Index $occurrence.Length $written))
+    $Correction.Kinds.Add('sostituzione nell''unità')
     Set-UnitText $segment $after
-    if ($segment.Kind -eq 'heading') { $correction.References = Update-TitleReferences $Target.Document $Glossary $before $after }
-    $Applied.Add($correction)
-    $segment.Marked = $true
     $Target.Document.Changed = $true
+    if ($segment.Kind -ne 'heading') { return $null }
+    $references = Update-TitleReferences $Target.Document $Glossary $before $after
+    if ($references.Count) {
+        $Correction.Undo.AddRange($references)
+        $Correction.Kinds.Add('rimandi al titolo')
+    }
     return $null
+}
+
+# Una voce del glossario gia' presente, o aggiunta da un'altra violazione, non si aggiunge di nuovo: la modifica
+# si salta e le altre modifiche della violazione restano.
+function Invoke-Insertion($Target, $Edit, $GlossaryTerms, $Terms, $Correction) {
+    if (-not $Target) { return 'la correzione indica un''unità che il documento non ha' }
+    $text = "$($Edit.text)".Trim()
+    $term = Get-GlossaryTerm $text
+    if ($Target.Glossary -and $term) {
+        if (-not $GlossaryTerms.Add($term)) { return $null }
+        $Terms.Add($term)
+    }
+    $invalid = Test-Correction 'paragraph' '' $text
+    if ($invalid) { return $invalid }
+    $inserted = Add-Paragraph $Target.Document $Target.Segment $text (-not $Target.Glossary)
+    $Correction.Undo.Add(@{ Document = $Target.Document; Inserted = $inserted })
+    $Correction.Kinds.Add($(if ($Target.Glossary) { 'voce del glossario' } else { 'paragrafo aggiunto' }))
+    return $null
+}
+
+# Il tratto con cui il giro dopo verifica una correzione che non scrive nell'unita': quello della violazione.
+function Set-ExcerptSpan($Correction) {
+    if ($Correction.Spans.Count -or -not $Correction.Excerpt) { return }
+    $text = Get-UnitText $Correction.Unit
+    $occurrence = Find-UniqueOccurrence $text $Correction.Excerpt
+    $index = if ($occurrence) { $occurrence.Index } else { $text.IndexOf($Correction.Excerpt, [StringComparison]::Ordinal) }
+    if ($index -ge 0) { $Correction.Spans.Add((New-Span $text $index $Correction.Excerpt.Length $Correction.Excerpt)) }
+}
+
+# Le modifiche di una violazione si applicano tutte o nessuna: una modifica non valida annulla quelle gia'
+# applicate. L'unita' da togliere si toglie dopo tutte le violazioni, e si verifica allora.
+function Invoke-Violation($Finding, [hashtable]$Targets, [hashtable]$Original, $Glossary, $GlossaryTerms) {
+    $edits = @(@($Finding.Edits) | Where-Object { $_ -and "$($_.kind)" -ne 'none' })
+    if (-not $edits) { return @{ Reason = 'il modello non propone una correzione' } }
+    $target = $Targets[$Finding.Unit]
+    $correction = New-Correction $Finding $target
+    $terms = [Collections.Generic.List[string]]::new()
+    $removal = $null
+    $reason = $null
+    foreach ($edit in $edits) {
+        $reason = switch ("$($edit.kind)") {
+            'replace' { Invoke-Replacement $target $edit $Original $Glossary $correction }
+            'insert' { Invoke-Insertion $Targets[[int]$edit.unit] $edit $GlossaryTerms $terms $correction }
+            'remove' { $removal = $target }
+            default { 'il modello non propone una correzione' }
+        }
+        if ($reason -or $correction.Deferred) { break }
+    }
+    if ($reason -or $correction.Deferred) {
+        Undo-Correction $correction
+        $terms | ForEach-Object { [void]$GlossaryTerms.Remove($_) }
+        $target.Segment.Marked = $true
+        return @{ Reason = $reason }
+    }
+    if ($correction.Undo.Count) { $target.Segment.Marked = $true }
+    Set-ExcerptSpan $correction
+    return @{ Correction = $correction; Removal = $removal }
 }
 
 function Invoke-Corrections($Document, $Glossary, $Findings) {
@@ -792,44 +875,26 @@ function Invoke-Corrections($Document, $Glossary, $Findings) {
     if ($Glossary) { foreach ($unit in (Get-Units $Glossary)) { $targets[$unit.Number] = @{ Document = $Glossary; Segment = $unit; Glossary = $true } } }
     $glossaryTerms = [Collections.Generic.HashSet[string]]::new([string[]]@(if ($Glossary) { Get-Units $Glossary | ForEach-Object { Get-GlossaryTerm (Get-UnitText $_) } | Where-Object { $_ } }))
     $original = @{}
-    $insertions = [Collections.Generic.List[object]]::new()
     $removals = [Collections.Generic.List[object]]::new()
     $applied = [Collections.Generic.List[object]]::new()
     $rejected = [Collections.Generic.List[object]]::new()
 
     foreach ($finding in $Findings) {
-        $target = if ("$($finding.Fix.kind)" -eq 'insert') { $targets[[int]$finding.Fix.unit] } else { $targets[$finding.Unit] }
-        $kind = if ($target) { "$($finding.Fix.kind)" } else { 'missing' }
-        $reason = switch ($kind) {
-            'replace' { Invoke-Replacement $target $finding $original $Glossary $applied }
-            'insert' {
-                $text = "$($finding.Fix.text)".Trim()
-                $term = Get-GlossaryTerm $text
-                if ($target.Glossary -and $term -and -not $glossaryTerms.Add($term)) { $null }
-                elseif (-not ($invalid = Test-Correction 'paragraph' '' $text)) { $insertions.Add(@{ Target = $target; Text = $text; Finding = $finding; Unit = $targets[$finding.Unit].Segment }); $null }
-                else { $invalid }
-            }
-            'remove' {
-                if ($target.Glossary) { 'la correzione cambia una voce del glossario' }
-                else { $removals.Add(@{ Target = $target; Finding = $finding }); $null }
-            }
-            'missing' { 'la correzione indica un''unità che il documento non ha' }
-            default { 'il modello non propone una correzione' }
-        }
-        if ($reason) { $rejected.Add([pscustomobject]@{ Finding = $finding; Reason = $reason }) }
-    }
-    foreach ($insertion in $insertions) {
-        $inserted = Add-Paragraph $insertion.Target.Document $insertion.Target.Segment $insertion.Text (-not $insertion.Target.Glossary)
-        if (-not $insertion.Unit) { continue }
-        $insertion.Unit.Marked = $true
-        $applied.Add(@{ Rule = $insertion.Finding.Rule; Unit = $insertion.Unit; Document = $insertion.Target.Document; Inserted = $inserted; References = @() })
+        $outcome = Invoke-Violation $finding $targets $original $Glossary $glossaryTerms
+        if ($outcome.Reason) { $rejected.Add([pscustomobject]@{ Finding = $finding; Reason = $outcome.Reason }); continue }
+        if ($outcome.Removal) { $removals.Add(@{ Target = $outcome.Removal; Finding = $finding; Correction = $outcome.Correction }); continue }
+        if ($outcome.Correction -and $outcome.Correction.Undo.Count) { $applied.Add($outcome.Correction) }
     }
     # Un'unita' tolta non puo' violare piu' nulla: la sua correzione non si verifica e non si annulla.
     foreach ($removal in $removals) {
         $segment = $removal.Target.Segment
         if ($removal.Target.Document.Segments.IndexOf($segment) -lt 0) { continue }
         $reason = Test-Removal $removal.Target.Document $segment
-        if ($reason) { $rejected.Add([pscustomobject]@{ Finding = $removal.Finding; Reason = $reason }); continue }
+        if ($reason) {
+            Undo-Correction $removal.Correction
+            $rejected.Add([pscustomobject]@{ Finding = $removal.Finding; Reason = $reason })
+            continue
+        }
         Remove-Unit $removal.Target.Document $segment
     }
     return @{ Applied = $applied; Rejected = $rejected }
@@ -926,21 +991,24 @@ function Invoke-SectionReview($File, $FileScope, $Context) {
 }
 
 # Una correzione resta solo se il giro dopo non trova piu' la stessa regola violata nel tratto che ha
-# scritto: la stessa regola violata altrove nella stessa unita' e' un'altra violazione, che si corregge
-# a sua volta. Un paragrafo aggiunto, o un tratto che non si ritrova, non ha un tratto da confrontare.
+# scritto nell'unita' o, se non vi scrive, nel tratto della violazione: la stessa regola violata altrove
+# nella stessa unita' e' un'altra violazione, che si corregge a sua volta. Un tratto che non si ritrova non
+# ha piu' nulla da confrontare; un tratto della violazione che l'unita' non conteneva si confronta per testo.
 function Test-StillViolated($Correction, $Findings) {
     $same = @($Findings | Where-Object { $_.Rule -eq $Correction.Rule -and $_.Unit -eq $Correction.Unit.Number })
     if (-not $same) { return $false }
-    if ($null -eq $Correction.Written) { return $true }
+    if (-not $Correction.Spans.Count) { return [bool]@($same | Where-Object { "$($_.Excerpt)" -ceq $Correction.Excerpt }) }
     $text = Get-UnitText $Correction.Unit
-    $at = $text.IndexOf($Correction.Left + $Correction.Written + $Correction.Right, [StringComparison]::Ordinal)
-    if ($at -lt 0) { return $true }
-    $start = $at + $Correction.Left.Length
-    $end = $start + $Correction.Written.Length
-    foreach ($finding in $same) {
-        $excerpts = @([regex]::Matches($text, [regex]::Escape("$($finding.Excerpt)")))
-        if (-not $excerpts) { return $true }
-        if (@($excerpts | Where-Object { $_.Index -le $end -and $start -le $_.Index + $_.Length })) { return $true }
+    foreach ($span in $Correction.Spans) {
+        $at = $text.IndexOf($span.Left + $span.Written + $span.Right, [StringComparison]::Ordinal)
+        if ($at -lt 0) { return $true }
+        $start = $at + $span.Left.Length
+        $end = $start + $span.Written.Length
+        foreach ($finding in $same) {
+            $excerpts = @([regex]::Matches($text, [regex]::Escape("$($finding.Excerpt)")))
+            if (-not $excerpts) { return $true }
+            if (@($excerpts | Where-Object { $_.Index -le $end -and $start -le $_.Index + $_.Length })) { return $true }
+        }
     }
     return $false
 }
@@ -950,7 +1018,8 @@ function Undo-IneffectiveCorrections($Applied, $Findings, [hashtable]$Rejections
     [array]::Reverse($ineffective)
     foreach ($correction in $ineffective) {
         Undo-Correction $correction
-        $Rejections[$correction.Unit] = @(@($Rejections[$correction.Unit]) + "$($correction.Rule): la correzione non toglie la violazione" | Where-Object { $_ })
+        $undone = @($correction.Kinds | Select-Object -Unique) -join ', '
+        $Rejections[$correction.Unit] = @(@($Rejections[$correction.Unit]) + "$($correction.Rule): la correzione non toglie la violazione (annullate insieme: $undone)" | Where-Object { $_ })
     }
 }
 
@@ -982,9 +1051,11 @@ function Test-Corrected {
     return $corrected
 }
 
-function Undo-Corrections {
+# Il glossario in memoria torna al checkout con i file: i giudizi dopo non riportano le voci scartate.
+function Undo-Corrections($Glossary) {
     git checkout -q -- $docsDirectory $decisionsDirectory 2>&1 | Out-Null
     $global:LASTEXITCODE = 0
+    if ($Glossary) { Reset-Document $Glossary }
 }
 
 # Le correzioni si applicano su una copia del commit di origine della PR, non sul commit di merge
@@ -1081,12 +1152,12 @@ function Publish-Judgement($Publisher, [string]$Subject, [string[]]$Trailers) {
 # Se non li superano, le sue correzioni si scartano e il file resta da giudicare.
 # I file cambiati solo perche' riportano un titolo corretto contano come giudicati con il file del
 # titolo, tranne quelli ancora da giudicare in questa verifica.
-function Publish-FileJudgement($Publisher, [string]$RelativePath, [string[]]$Pending, [string[]]$Propagated) {
+function Publish-FileJudgement($Publisher, [string]$RelativePath, [string[]]$Pending, [string[]]$Propagated, $Glossary) {
     $corrected = Show-Corrections
     if ($corrected) {
         $objective = Test-ObjectiveChecks $RelativePath
         if ($objective) {
-            Undo-Corrections
+            Undo-Corrections $Glossary
             $script:Propagated.Clear()
             return @{ Issue = $objective; Stop = $false }
         }
@@ -1160,6 +1231,11 @@ function Get-TextFingerprint([string]$Text) {
 
 # L'impronta di un giudizio: il testo del file, le regole del suo tipo, il riferimento e il glossario che il
 # modello riceve. Se nessuno dei quattro cambia, il giudizio sarebbe lo stesso.
+function Read-GlossaryText([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    return [IO.File]::ReadAllText($Path)
+}
+
 function Get-JudgementFingerprint([string]$Path, $Profile, [string]$Glossary) {
     $content = [IO.File]::ReadAllText($Path)
     return Get-TextFingerprint ((@($content, $Profile.RulesKey, $Profile.Reference, $Glossary) -join "`n`0`n"))
@@ -1198,10 +1274,11 @@ function Read-JudgementStores {
 }
 
 # Il ramo dei giudizi tiene l'ultimo giudizio di ogni file per ogni ramo di destinazione: <ramo>/<file>.json con le
-# impronte e i rilievi, e <ramo>/<file> con il testo corretto se il giudizio l'ha cambiato. La ripresa cerca l'impronta
-# fra le voci di tutti i rami: la run di main ritrova quelli pagati dalla run della bozza sullo stesso testo, con le
-# stesse regole e lo stesso contesto.
+# impronte e i rilievi, <ramo>/<file> con il testo corretto se il giudizio l'ha cambiato e <ramo>/<file>.glossary/ con
+# il glossario che ha cambiato. La ripresa cerca l'impronta fra le voci di tutti i rami: la run di main ritrova quelli
+# pagati dalla run della bozza sullo stesso testo, con le stesse regole e lo stesso contesto.
 # Le voci salvate sotto l'impronta, prima della voce per file, si tolgono al primo salvataggio.
+$GlossarySuffix = '.glossary'
 $LegacyJudgementEntry = '^[0-9a-f]{64}(\.json$|/)'
 
 function Read-SharedJudgementStore([string]$Reference) {
@@ -1219,16 +1296,23 @@ function Read-SharedJudgement([string]$Reference, [string]$Path) {
     catch { return $null }
 }
 
-function Find-SharedJudgement($Store, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$Glossary) {
+# Il glossario che un giudizio ha cambiato torna con il file: senza le sue voci il file ripreso non e' il testo che
+# il giudizio ha lasciato.
+function Find-SharedJudgement($Store, [string]$RelativePath, [string]$Fingerprint, $Profile, [string]$GlossaryPath) {
     foreach ($branch in Get-SharedJudgementBranches $Store $RelativePath) {
         $entry = Read-SharedJudgement $Store.Reference "$branch/$RelativePath.json"
         if (-not $entry) { continue }
         if ($entry.output -eq $Fingerprint) { return $entry }
         if ($entry.input -ne $Fingerprint -or -not (Test-SideStoreFile $Store.Reference "$branch/$RelativePath")) { continue }
         $original = [IO.File]::ReadAllText($RelativePath)
+        $originalGlossary = Read-GlossaryText $GlossaryPath
+        $glossaryFolder = "$branch/$RelativePath$GlossarySuffix"
+        $withGlossary = $GlossaryPath -and (Test-SideStoreFile $Store.Reference "$glossaryFolder/$GlossaryPath")
         Restore-SideStoreFile $Store.Reference $branch $RelativePath
-        if ((Get-JudgementFingerprint $RelativePath $Profile $Glossary) -eq $entry.output) { return $entry }
+        if ($withGlossary) { Restore-SideStoreFile $Store.Reference $glossaryFolder $GlossaryPath }
+        if ((Get-JudgementFingerprint $RelativePath $Profile (Read-GlossaryText $GlossaryPath)) -eq $entry.output) { return $entry }
         [IO.File]::WriteAllText($RelativePath, $original)
+        if ($withGlossary) { [IO.File]::WriteAllText($GlossaryPath, $originalGlossary) }
     }
     return $null
 }
@@ -1267,11 +1351,14 @@ function Write-JudgementCache([string]$Path, [hashtable]$Entries) {
 # Ogni file giudicato va subito nel ramo dei giudizi e sostituisce la voce del file per lo stesso ramo di
 # destinazione: una run fallita dopo, o la run di un altro ramo con lo stesso testo, riprende correzioni e rilievi senza
 # pagarli di nuovo.
-function Save-RunProgress($Entry, [string]$RelativePath) {
+function Save-RunProgress($Entry, [string]$RelativePath, [string]$GlossaryPath, [string]$GlossaryBefore) {
     $entryPath = "$runTargetBranch/$RelativePath"
     $files = [ordered]@{ "$entryPath.json" = ConvertTo-Json -InputObject $Entry -Depth 5 }
-    if ($Entry.input -ne $Entry.output) { $files[$entryPath] = Get-Item -LiteralPath $RelativePath }
-    $removed = @("^$([regex]::Escape($entryPath))(\.json)?$", $LegacyJudgementEntry)
+    if ($Entry.input -ne $Entry.output) {
+        $files[$entryPath] = Get-Item -LiteralPath $RelativePath
+        if ($GlossaryPath -and (Read-GlossaryText $GlossaryPath) -cne $GlossaryBefore) { $files["$entryPath$GlossarySuffix/$GlossaryPath"] = Get-Item -LiteralPath $GlossaryPath }
+    }
+    $removed = @("^$([regex]::Escape($entryPath))(\.json|$([regex]::Escape($GlossarySuffix))/.+)?$", $LegacyJudgementEntry)
     try { Save-SideStoreFiles $judgementsBranch $files @("docs: record the style judgement of $RelativePath for $runTargetBranch", $SkipCi) $removed }
     catch {
         $script:UnsavedJudgements++
@@ -1305,8 +1392,8 @@ function Get-RunFindingLines([string]$RelativePath, [string[]]$Findings) {
 
 # Un file in sospeso nella run: giudicato con le correzioni, riportato al testo precedente se le correzioni rompono
 # i controlli oggettivi; i rilievi che restano e il registro del giudizio.
-function Invoke-RunFileReview($Review, $FileScope, $FileContext, [string]$RelativePath, [string]$Glossary) {
-    $before = Get-JudgementFingerprint $RelativePath $Review.Profile $Glossary
+function Invoke-RunFileReview($Review, $FileScope, $FileContext, [string]$RelativePath, [string]$GlossaryPath) {
+    $before = Get-JudgementFingerprint $RelativePath $Review.Profile (Read-GlossaryText $GlossaryPath)
     $remaining = $FileContext.Remaining.Count
     $FileContext.Unjudged = [Collections.Generic.List[object]]::new()
     Invoke-SectionReview $Review.File $FileScope $FileContext
@@ -1316,12 +1403,12 @@ function Invoke-RunFileReview($Review, $FileScope, $FileContext, [string]$Relati
         Write-Host "##vso[task.logissue type=warning]${RelativePath}: regole non giudicate dal modello: $($gap.Rules -join '; ') (giro $($gap.Round))"
     }
     if ((Test-Corrected) -and (Test-ObjectiveChecks $RelativePath)) {
-        Undo-Corrections
+        Undo-Corrections $FileContext.Glossary
         $findings += "correzioni dello stile scartate: i controlli oggettivi falliscono sul testo corretto"
     }
     $script:Propagated.Clear()
     Save-RunCheckout
-    return @{ input = $before; output = Get-JudgementFingerprint $RelativePath $Review.Profile $Glossary; findings = @($findings); complete = -not $FileContext.Unjudged.Count }
+    return @{ input = $before; output = Get-JudgementFingerprint $RelativePath $Review.Profile (Read-GlossaryText $GlossaryPath); findings = @($findings); complete = -not $FileContext.Unjudged.Count }
 }
 
 function Get-RunStyleIssues {
@@ -1329,7 +1416,7 @@ function Get-RunStyleIssues {
     if ($setup.Issue) { return $setup.Issue }
     $sections = Get-SectionFiles $docsDirectory
     $glossaryFile = $sections | Where-Object { $glossaryFileName -and $_.Name -eq $glossaryFileName } | Select-Object -First 1
-    $glossaryText = if ($glossaryFile) { [IO.File]::ReadAllText($glossaryFile.FullName) } else { '' }
+    $glossaryPath = if ($glossaryFile) { ConvertTo-RepositoryPath $glossaryFile.FullName } else { '' }
     try { $scope = Get-RunScope }
     catch { return New-Issue $JudgeScope 'verifica non eseguita' $_.Exception.Message }
     $context = @{
@@ -1355,33 +1442,35 @@ function Get-RunStyleIssues {
         if (-not $review.Profile.Rules) { continue }
         $fileScope = Get-FileScope $scope $relativePath $review.Profile
         if (-not $fileScope.All -and -not $fileScope.Lines) { continue }
+        $glossaryText = Read-GlossaryText $glossaryPath
         $fingerprint = Get-JudgementFingerprint $relativePath $review.Profile $glossaryText
-        $entry = Find-SharedJudgement $shared $relativePath $fingerprint $review.Profile $glossaryText
+        $entry = Find-SharedJudgement $shared $relativePath $fingerprint $review.Profile $glossaryPath
         if (-not $entry) { $entry = Find-CachedJudgement $stores $relativePath $fingerprint $review.Profile $glossaryText }
         $complete = $true
         if ($entry) {
             Write-Host "${relativePath}: giudizio ripreso senza modello"
+            if ($context.Glossary) { Reset-Document $context.Glossary }
             Save-RunCheckout
         }
         else {
             $fileContext = $context.Clone()
             foreach ($name in $review.Profile.Keys) { $fileContext[$name] = $review.Profile[$name] }
-            try { $entry = Invoke-RunFileReview $review $fileScope $fileContext $relativePath $glossaryText }
+            try { $entry = Invoke-RunFileReview $review $fileScope $fileContext $relativePath $glossaryPath }
             catch {
-                Undo-Corrections
+                Undo-Corrections $context.Glossary
                 return New-Issue $JudgeScope 'verifica non eseguita' "$($review.File.Name): $($_.Exception.Message)"
             }
             $complete = $entry.complete
             $entry.Remove('complete')
             # Un giudizio con regole senza voce e' incompleto: non si registra, cosi' la run successiva rigiudica il file.
-            if ($complete) { Save-RunProgress $entry $relativePath }
+            if ($complete) { Save-RunProgress $entry $relativePath $glossaryPath $glossaryText }
         }
         if ($complete) { $judged[$relativePath] = $entry }
         Get-RunFindingLines $relativePath @($entry.findings) | ForEach-Object { $findings.Add($_) }
     }
     $unsaved = if ($script:UnsavedJudgements) { "; giudizi non salvati sul ramo ${judgementsBranch}: $($script:UnsavedJudgements)" } else { '' }
     Write-Host "Giudizio dello stile: $($script:Usage.Requests) richieste, $($script:Usage.Input) token in ingresso, $($script:Usage.Output) in uscita$unsaved"
-    Write-JudgementCache $cacheFile (Get-CheckoutJudgements $stores[0].Entries $judged $reviews $glossaryText)
+    Write-JudgementCache $cacheFile (Get-CheckoutJudgements $stores[0].Entries $judged $reviews (Read-GlossaryText $glossaryPath))
     Write-RunFindings @($findings)
     $script:Tolerated = @($findings)
     return @()
@@ -1440,7 +1529,7 @@ function Get-StyleIssues {
             $pendingOnly = $fix -and -not $fileScope.All -and -not $fileScope.Lines -and $fileScope.Pending
             try { Invoke-SectionReview $review.File $fileScope $fileContext }
             catch {
-                Undo-Corrections
+                Undo-Corrections $context.Glossary
                 $issues += New-Issue $JudgeScope 'verifica non eseguita' "$($review.File.Name): $($_.Exception.Message)"
                 $completed = $false
                 break
@@ -1449,7 +1538,7 @@ function Get-StyleIssues {
             if ($pendingOnly -and $context.Remaining.Count -gt $remaining -and -not (Test-Corrected)) { continue }
             $pending = @($context.Remaining | Select-Object -Skip $remaining | ForEach-Object { $_.Pending })
             $propagated = @($script:Propagated | Where-Object { $_ -ne $relativePath -and -not $queued.Contains($_) })
-            $published = Publish-FileJudgement $publisher $relativePath $pending $propagated
+            $published = Publish-FileJudgement $publisher $relativePath $pending $propagated $context.Glossary
             $propagated | ForEach-Object { [void]$script:Propagated.Remove($_) }
             if ($published.Issue) { $issues += $published.Issue }
             if ($published.Stop) { $completed = $false; $publishable = $false; break }
