@@ -7,8 +7,8 @@
 .DESCRIPTION
     Il modello e' sostituito da un endpoint locale che risponde come Azure OpenAI, o come l'API
     Messages di Anthropic sul suo percorso: per ogni regola registrata restituisce una violazione,
-    nella voce della regola, per ogni unita' segnata della sezione che contiene la frase indicata,
-    con la correzione registrata; conserva le richieste ricevute e, in route-<n>.json, il percorso e
+    con il titolo della regola, per ogni unita' segnata della sezione che contiene la frase indicata,
+    con la correzione registrata, e non cita le regole senza violazioni; conserva le richieste ricevute e, in route-<n>.json, il percorso e
     le intestazioni di autenticazione; l'API dei modelli di Anthropic risponde con il massimo di uscita
     del modello. Le prove verificano cosa lo script manda al modello, come riporta la
     risposta e come applica le correzioni; il giudizio vero del modello si prova con gli esempi
@@ -42,16 +42,11 @@ BeforeAll {
             $glossaryPart, $sectionPart = $user -split '(?:SEZIONE|DECISIONE) DA GIUDICARE \([^)]*\)', 2
             $section = Read-Units $sectionPart
             $glossary = Read-Units $glossaryPart
-            $verdict = [ordered]@{}
+            $violations = [Collections.Generic.List[object]]::new()
             $schema = if ($Request.output_config) { $Request.output_config.format.schema } else { $Request.response_format.json_schema.schema }
-            $omitted = Join-Path $State 'omit-rule'
-            $omit = @()
-            if ((Test-Path $omitted) -and -not $user.Contains('REGOLE CHE LA RISPOSTA PRECEDENTE NON HA GIUDICATO')) { $omit += (Get-Content -Raw $omitted).Trim() }
-            if (Test-Path (Join-Path $State 'omit-always')) { $omit += (Get-Content -Raw (Join-Path $State 'omit-always')).Trim() }
-            if (Test-Path (Join-Path $State 'omit-all')) { $omit += @($schema.properties.rules.items.properties.rule.enum) }
-            $schema.properties.rules.items.properties.rule.enum | Where-Object { $omit -notcontains $_ } | ForEach-Object { $verdict[$_] = [Collections.Generic.List[object]]::new() }
+            $allowed = @($schema.properties.violations.items.properties.rule.enum)
             foreach ($rule in $Rules) {
-                if (-not $verdict.Contains($rule.rule)) { continue }
+                if ($allowed -notcontains $rule.rule) { continue }
                 if ($rule.until -and $user.Contains($rule.until)) { continue }
                 if ($rule.after -and -not $user.Contains($rule.after)) { continue }
                 foreach ($unit in ($section | Where-Object { ($_.Marked -or $rule.everywhere) -and $_.Text.Contains($rule.match) })) {
@@ -64,10 +59,10 @@ BeforeAll {
                     elseif ($rule.insert) { $edits.Add(@{ kind = 'insert'; unit = $target; find = ''; text = $rule.insert }) }
                     if ($rule.glossaryInsert) { $edits.Add(@{ kind = 'insert'; unit = $glossary[0].Number; find = ''; text = $rule.glossaryInsert }) }
                     if (-not $edits.Count) { $edits.Add(@{ kind = 'none'; unit = $target; find = ''; text = '' }) }
-                    $verdict[$rule.rule].Add(@{ unit = $unit.Number; excerpt = $rule.match; explanation = 'viola la regola'; edits = @($edits) })
+                    $violations.Add(@{ rule = $rule.rule; unit = $unit.Number; excerpt = $rule.match; explanation = 'viola la regola'; edits = @($edits) })
                 }
             }
-            return @{ rules = @($verdict.Keys | ForEach-Object { @{ rule = $_; violations = @($verdict[$_]) } }) }
+            return @{ violations = @($violations) }
         }
 
         $listener = [Net.HttpListener]::new()
@@ -515,11 +510,11 @@ Describe "Funzionalità: Verifica della documentazione architetturale — giudiz
             $user | Should -BeLike '*`[4`*`] - Va detto che*'
         }
 
-        It "E la risposta ha una voce per ogni regola della guida" {
+        It "E la risposta è l'elenco delle violazioni, ognuna con il titolo di una regola della guida" {
             $schema = $request.response_format.json_schema.schema
-            $schema.required | Should -Be @('rules')
-            $schema.properties.rules.items.required | Should -Be @('rule', 'violations')
-            $schema.properties.rules.items.properties.rule.enum | Should -Be @($Filler, $SelfReference)
+            $schema.required | Should -Be @('violations')
+            $schema.properties.violations.items.required | Should -Be @('rule', 'unit', 'excerpt', 'explanation', 'edits')
+            $schema.properties.violations.items.properties.rule.enum | Should -Be @($Filler, $SelfReference)
         }
 
         It "E la verifica nomina le tre violazioni" {
@@ -937,12 +932,12 @@ Describe "Test-DocumentationStyle — cosa si manda al modello" {
         $request.model | Should -Be 'giudice'
         $request.response_format.type | Should -Be 'json_schema'
         $request.response_format.json_schema.strict | Should -BeTrue
-        $request.response_format.json_schema.schema.properties.rules.items.properties.violations.items.required | Should -Be @('unit', 'excerpt', 'explanation', 'edits')
+        $request.response_format.json_schema.schema.properties.violations.items.required | Should -Be @('rule', 'unit', 'excerpt', 'explanation', 'edits')
     }
 
     It "Le regole sono i titoli della parte Regole, non quelli degli esempi" {
         Invoke-StyleCheck (New-Docs) | Out-Null
-        @((Get-StubRequests)[0].response_format.json_schema.schema.properties.rules.items.properties.rule.enum).Count | Should -Be 2
+        @((Get-StubRequests)[0].response_format.json_schema.schema.properties.violations.items.properties.rule.enum).Count | Should -Be 2
     }
 
     It "Chiede il seme configurato" {
@@ -1048,8 +1043,8 @@ Describe "Test-DocumentationStyle — cosa si manda al modello" {
             $requests = @(Get-StubRequests)
             $decision = $requests | Where-Object { (Get-UserMessage $_) -like '*DECISIONE DA GIUDICARE (0002-nuova.md)*' }
             $section = $requests | Where-Object { (Get-UserMessage $_) -like '*SEZIONE DA GIUDICARE (02-vincoli.md)*' }
-            @($decision.response_format.json_schema.schema.properties.rules.items.properties.rule.enum) | Should -Be @($Filler, $DecisionRule)
-            @($section.response_format.json_schema.schema.properties.rules.items.properties.rule.enum) | Should -Be @($Filler, $SectionRule)
+            @($decision.response_format.json_schema.schema.properties.violations.items.properties.rule.enum) | Should -Be @($Filler, $DecisionRule)
+            @($section.response_format.json_schema.schema.properties.violations.items.properties.rule.enum) | Should -Be @($Filler, $SectionRule)
             $decisionGuide = ($decision.messages | Where-Object role -EQ 'system').content
             $sectionGuide = ($section.messages | Where-Object role -EQ 'system').content
             $decisionGuide | Should -Not -BeLike "*$SectionRule*"
@@ -1775,57 +1770,7 @@ Describe "Funzionalità: Modello linguistico delle pipeline di documentazione" {
         }
 
         It "E le trenta regole sono i valori ammessi della voce" {
-            @($schema.properties.rules.items.properties.rule.enum) | Should -Be @(1..30 | ForEach-Object { "Regola numero $_" })
-        }
-    }
-
-    Context "Scenario: una risposta che salta una regola" {
-        BeforeAll {
-            Reset-Stub
-            Set-StubRules @(@{ match = 'gira su Azure'; rule = $Filler })
-            [IO.File]::WriteAllText((Join-Path $StubState 'omit-rule'), $SelfReference)
-            $res = Invoke-StyleCheck (New-Docs) 'enforce'
-            $requests = @(Get-StubRequests | Where-Object { (Get-UserMessage $_) -like '*SEZIONE DA GIUDICARE (02-vincoli.md)*' })
-        }
-
-        It "Allora il giudice chiede una seconda volta solo la regola mancante" {
-            $requests.Count | Should -Be 2
-            Get-UserMessage $requests[1] | Should -BeLike "*REGOLE CHE LA RISPOSTA PRECEDENTE NON HA GIUDICATO*- $SelfReference"
-            Get-UserMessage $requests[1] | Should -Not -BeLike "*- $Filler*"
-        }
-
-        It "E la violazione della prima risposta resta" {
-            $res.ExitCode | Should -Be 1 -Because $res.Output
-            Get-Issues $res.Output | Where-Object { $_ -like "Vincoli: $Filler («gira su Azure»*" } | Should -Not -BeNullOrEmpty -Because $res.Output
-        }
-    }
-
-    Context "Scenario: una seconda risposta che giudica solo alcune delle regole chieste" {
-        BeforeAll {
-            Reset-Stub
-            [IO.File]::WriteAllText((Join-Path $StubState 'omit-rule'), $Filler)
-            [IO.File]::WriteAllText((Join-Path $StubState 'omit-always'), $SelfReference)
-            $res = Invoke-StyleCheck (New-Docs) 'enforce'
-        }
-
-        It "Allora la verifica non passa e nomina la regola che resta senza voce" {
-            $res.ExitCode | Should -Be 1 -Because $res.Output
-            @(Get-StubRequests).Count | Should -Be 2
-            Get-Issues $res.Output | Where-Object { $_ -like "*verifica non eseguita*il modello non ha giudicato le regole: $SelfReference)*" } | Should -Not -BeNullOrEmpty -Because $res.Output
-        }
-    }
-
-    Context "Scenario: nessuna voce neppure dopo la richiesta delle regole mancanti" {
-        BeforeAll {
-            Reset-Stub
-            New-Item -ItemType File -Path (Join-Path $StubState 'omit-all') | Out-Null
-            $res = Invoke-StyleCheck (New-Docs) 'enforce'
-        }
-
-        It "Allora le regole valgono giudicate senza violazioni e il riepilogo conta le voci" {
-            $res.ExitCode | Should -Be 0 -Because $res.Output
-            @(Get-StubRequests | Where-Object { (Get-UserMessage $_) -like '*DA GIUDICARE (01-introduzione-e-obiettivi.md)*' }).Count | Should -Be 2
-            $res.Output | Should -Match '\S+\.md, giro 1: regole attese (\d+), restituite 0 al primo tentativo e 0 su \1 al secondo'
+            @($schema.properties.violations.items.properties.rule.enum) | Should -Be @(1..30 | ForEach-Object { "Regola numero $_" })
         }
     }
 
@@ -2102,42 +2047,6 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
         finally { Remove-RunRepository $repository }
     }
 
-    It "Una seconda risposta che giudica solo alcune delle regole chieste lascia le altre come rilievo, e il file fuori dalla cache" {
-        Reset-Stub
-        Set-StubRules @(@{ match = 'È importante sottolineare che i dati'; rule = $Filler; replacement = 'I dati' })
-        [IO.File]::WriteAllText((Join-Path $StubState 'omit-rule'), $Filler)
-        [IO.File]::WriteAllText((Join-Path $StubState 'omit-always'), $SelfReference)
-        $repository = New-RunRepository $Filled
-        try {
-            $res = Invoke-RunStyleCheck $repository @{ STYLE_MAX_ROUNDS = '2' }
-            $res.ExitCode | Should -Be 0 -Because $res.Output
-            $vincoli = [IO.File]::ReadAllText((Join-Path $repository.Root 'docs/architecture/02-vincoli.md'))
-            $vincoli | Should -BeLike '*I dati restano in Italia.*' -Because 'le voci restituite valgono'
-            [IO.File]::ReadAllText($repository.Findings) | Should -Match ("(?m)^- ``docs/architecture/02-vincoli\.md``: regole non giudicate: $([regex]::Escape($SelfReference)) \(unità segnate: \d+(, \d+)*\)$")
-            Get-Issues $res.Output 'warning' | Where-Object { $_ -match "02-vincoli\.md: regole non giudicate dal modello: $([regex]::Escape($SelfReference))" } | Should -Not -BeNullOrEmpty -Because $res.Output
-            $res.Output | Should -Match '02-vincoli\.md, giro 1: regole attese (\d+), restituite \d+ al primo tentativo e 1 su 2 al secondo'
-            $cache = [IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable
-            $cache.Keys | Should -Not -Contain 'docs/architecture/02-vincoli.md'
-            Get-OriginBranches $repository | Should -Be @('refs/heads/main')
-        }
-        finally { Remove-RunRepository $repository }
-    }
-
-    It "Nessuna voce neppure dopo la richiesta delle regole mancanti vale come giudizio senza violazioni, registrato nella cache" {
-        Reset-Stub
-        New-Item -ItemType File -Path (Join-Path $StubState 'omit-all') | Out-Null
-        $repository = New-RunRepository $Filled
-        try {
-            $res = Invoke-RunStyleCheck $repository
-            $res.ExitCode | Should -Be 0 -Because $res.Output
-            Test-Path $repository.Findings | Should -BeFalse
-            $res.Output | Should -Match '02-vincoli\.md, giro 1: regole attese (\d+), restituite 0 al primo tentativo e 0 su \1 al secondo'
-            $cache = [IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable
-            $cache.Keys | Should -Contain 'docs/architecture/02-vincoli.md'
-        }
-        finally { Remove-RunRepository $repository }
-    }
-
     It "Un ramo di base assente dall'origin ferma il passo nominandolo" {
         Reset-Stub
         $repository = New-RunRepository $Filled
@@ -2289,6 +2198,85 @@ git -C '$other' push -q '$($repository.Bare)' HEAD:refs/heads/style-judgements
             }
         }
     }
+
+    Describe "Funzionalità: Il giudizio dello stile riporta solo le violazioni (ADR-2699)" {
+
+        Context "Scenario: nella run del documento il modello non cita nessuna regola" {
+            BeforeAll {
+                Reset-Stub
+                $repository = New-RunRepository $Filled
+                $res = Invoke-RunStyleCheck $repository
+                $requests = @(Get-StubRequests | Where-Object { (Get-UserMessage $_) -like '*SEZIONE DA GIUDICARE (02-vincoli.md)*' })
+                $cache = [IO.File]::ReadAllText((Join-Path $repository.Root '.style-judgements')) | ConvertFrom-Json -AsHashtable
+                $findingsWritten = Test-Path $repository.Findings
+            }
+            AfterAll { Remove-RunRepository $repository }
+
+            It "Allora una regola che il modello non cita è rispettata e il documento non ha rilievi" {
+                $res.ExitCode | Should -Be 0 -Because $res.Output
+                $findingsWritten | Should -BeFalse
+            }
+
+            It "E la run non segnala regole non giudicate" {
+                Get-Issues $res.Output 'warning' | Where-Object { $_ -match 'regole non giudicate' } | Should -BeNullOrEmpty -Because $res.Output
+                $res.Output | Should -Not -Match 'regole attese'
+            }
+
+            It "E il modello riceve una sola richiesta, senza una seconda chiamata per le regole mancanti" {
+                $requests.Count | Should -Be 1
+            }
+
+            It "E il giudizio si registra, così la run dopo non paga di nuovo" {
+                $cache.Keys | Should -Contain 'docs/architecture/02-vincoli.md'
+            }
+        }
+
+        Context "Scenario: nella run del documento restano tutte le violazioni restituite" {
+            BeforeAll {
+                Reset-Stub
+                Set-StubRules @(
+                    @{ match = 'È importante sottolineare che'; rule = $Filler }
+                    @{ match = 'restano in Italia'; rule = $SelfReference })
+                $repository = New-RunRepository $Filled
+                $res = Invoke-RunStyleCheck $repository @{ STYLE_MAX_ROUNDS = '1' }
+                $lines = @(Get-Content $repository.Findings | Where-Object { $_ -like '- *' })
+            }
+            AfterAll { Remove-RunRepository $repository }
+
+            It "Allora il file dei rilievi riporta entrambe le violazioni, ognuna con la sua regola" {
+                $res.ExitCode | Should -Be 0 -Because $res.Output
+                $lines | Where-Object { $_ -like "*02-vincoli.md?: Vincoli: $Filler («È importante sottolineare che»*" } | Should -Not -BeNullOrEmpty -Because ($lines -join "`n")
+                $lines | Where-Object { $_ -like "*02-vincoli.md?: Vincoli: $SelfReference («restano in Italia»*" } | Should -Not -BeNullOrEmpty -Because ($lines -join "`n")
+            }
+
+            It "E nessun rilievo nomina regole non giudicate" {
+                $lines | Where-Object { $_ -match 'regole non giudicate' } | Should -BeNullOrEmpty
+            }
+        }
+
+        Context "Scenario: nel controllo di qualità il modello cita una sola regola" {
+            BeforeAll {
+                Reset-Stub
+                Set-StubRules @(@{ match = 'gira su Azure'; rule = $Filler })
+                $res = Invoke-StyleCheck (New-Docs) 'enforce'
+                $requests = @(Get-StubRequests | Where-Object { (Get-UserMessage $_) -like '*SEZIONE DA GIUDICARE (02-vincoli.md)*' })
+            }
+
+            It "Allora la verifica nomina la violazione restituita" {
+                $res.ExitCode | Should -Be 1 -Because $res.Output
+                Get-Issues $res.Output | Where-Object { $_ -like "Vincoli: $Filler («gira su Azure»*" } | Should -Not -BeNullOrEmpty -Because $res.Output
+            }
+
+            It "E la verifica non dà l'errore delle regole non giudicate" {
+                Get-Issues $res.Output | Where-Object { $_ -match 'non ha giudicato|verifica non eseguita' } | Should -BeNullOrEmpty -Because $res.Output
+            }
+
+            It "E il modello riceve una sola richiesta per la sezione, senza chiedere le regole mancanti" {
+                $requests.Count | Should -Be 1
+                Get-UserMessage $requests[0] | Should -Not -BeLike '*NON HA GIUDICATO*'
+            }
+        }
+    }
 }
 
 # Lo scenario del requisito «Un documento, una run, una PR» sui rilievi di stile che la correzione non risolve, con il
@@ -2382,26 +2370,65 @@ Describe "Test-DocumentationStyle.ps1 — le modifiche di una violazione" {
         It "la correzione di una violazione e' un elenco di modifiche, e lo schema non cresce con il numero delle regole" {
             $one = New-FindingsSchema @('A')
             $many = New-FindingsSchema @('A', 'B', 'C', 'D')
-            $violation = $one.properties.rules.items.properties.violations.items
-            $violation.required | Should -Be @('unit', 'excerpt', 'explanation', 'edits')
+            $violation = $one.properties.violations.items
             $violation.properties.edits.type | Should -Be 'array'
             $violation.properties.edits.items.required | Should -Be @('kind', 'unit', 'find', 'text')
             $violation.properties.edits.items.properties.kind.enum | Should -Be @('replace', 'insert', 'remove', 'none')
-            $one.properties.rules.items.properties.rule.enum = @()
-            $many.properties.rules.items.properties.rule.enum = @()
+            $one.properties.violations.items.properties.rule.enum = @()
+            $many.properties.violations.items.properties.rule.enum = @()
             (ConvertTo-Json $one -Depth 20 -Compress) | Should -Be (ConvertTo-Json $many -Depth 20 -Compress)
+        }
+
+        # ADR-2699: la risposta del giudice porta solo le violazioni; una regola che non compare e' rispettata.
+        It "ADR-2699: la risposta porta solo le violazioni, e una regola si nomina soltanto nella sua violazione" {
+            $schema = New-FindingsSchema @('A', 'B')
+            @($schema.properties.Keys) | Should -Be @('violations')
+            $schema.required | Should -Be @('violations')
+            $schema.properties.violations.type | Should -Be 'array'
+            $schema.properties.violations.items.required | Should -Be @('rule', 'unit', 'excerpt', 'explanation', 'edits')
+            $schema.properties.violations.items.properties.rule.enum | Should -Be @('A', 'B')
+            Get-Command Get-MissingRules -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'una regola non citata non si chiede di nuovo al modello'
         }
     }
 
     Context "Invoke-Judge" {
+        BeforeEach {
+            $script:JudgeResponse = '{"violations":[]}'
+            Mock Invoke-LanguageModel { @{ Response = ($script:JudgeResponse | ConvertFrom-Json); Usage = @{ Input = 3; Output = 2 } } }
+        }
+
         It "ogni rilievo porta tutte le modifiche della sua violazione" {
-            Mock Invoke-LanguageModel {
-                $response = '{"rules":[{"rule":"Niente sigle","violations":[{"unit":2,"excerpt":"SLA","explanation":"sigla","edits":[{"kind":"replace","unit":2,"find":"lo SLA","text":"lo SLA (accordo)"},{"kind":"insert","unit":3,"find":"","text":"**SLA**: accordo."}]}]}]}'
-                @{ Response = ($response | ConvertFrom-Json); Usage = @{ Input = 1; Output = 1 }; StopReason = 'end_turn' }
-            }
+            $script:JudgeResponse = '{"violations":[{"rule":"Niente sigle","unit":2,"excerpt":"SLA","explanation":"sigla","edits":[{"kind":"replace","unit":2,"find":"lo SLA","text":"lo SLA (accordo)"},{"kind":"insert","unit":3,"find":"","text":"**SLA**: accordo."}]}]}'
             $findings = @(Invoke-Judge @{ Rules = @('Niente sigle'); System = ''; Schema = @{} } 'messaggio')
             $findings.Count | Should -Be 1
+            $findings[0].Rule | Should -Be 'Niente sigle'
+            $findings[0].Unit | Should -Be 2
             @($findings[0].Edits | ForEach-Object kind) | Should -Be @('replace', 'insert')
+        }
+
+        It "una risposta che non cita una regola la lascia rispettata, con una sola richiesta al modello" {
+            $script:JudgeResponse = '{"violations":[{"rule":"Niente sigle","unit":2,"excerpt":"SLA","explanation":"sigla","edits":[]},{"rule":"Niente sigle","unit":4,"excerpt":"API","explanation":"sigla","edits":[]}]}'
+            $findings = @(Invoke-Judge @{ Rules = @('Niente sigle', 'Niente riempitivi'); System = ''; Schema = @{} } 'messaggio')
+            @($findings | ForEach-Object Unit) | Should -Be @(2, 4)
+            Should -Invoke Invoke-LanguageModel -Times 1 -Exactly
+        }
+
+        It "una risposta senza violazioni non da' rilievi e conta la richiesta e i token" {
+            $script:Usage = @{ Requests = 0; Input = 0; Output = 0 }
+            @(Invoke-Judge @{ Rules = @('Niente sigle'); System = ''; Schema = @{} } 'messaggio').Count | Should -Be 0
+            $script:Usage.Requests | Should -Be 1
+            $script:Usage.Input | Should -Be 3
+            $script:Usage.Output | Should -Be 2
+        }
+
+        It "una violazione di una regola che non vale per il documento si scarta" {
+            $script:JudgeResponse = '{"violations":[{"rule":"Regola di un altro profilo","unit":2,"excerpt":"SLA","explanation":"sigla","edits":[]}]}'
+            @(Invoke-Judge @{ Rules = @('Niente sigle'); System = ''; Schema = @{} } 'messaggio').Count | Should -Be 0
+        }
+
+        It "una risposta troncata resta un errore del fornitore" {
+            Mock Invoke-LanguageModel { throw 'risposta di giudice interrotta: stop_reason max_tokens' }
+            { Invoke-Judge @{ Rules = @('Niente sigle'); System = ''; Schema = @{} } 'messaggio' } | Should -Throw '*stop_reason max_tokens*'
         }
     }
 
@@ -2735,6 +2762,46 @@ Describe "Test-DocumentationStyle.ps1 — le modifiche di una violazione" {
             $entry = Invoke-RunFileReview $review @{} $fileContext 'docs/architecture/02-vincoli.md' 'docs/architecture/03-glossario.md'
             Should -Invoke Undo-Corrections -Times 1 -ParameterFilter { $Glossary -eq 'glossario in memoria' }
             $entry.findings | Should -Contain 'correzioni dello stile scartate: i controlli oggettivi falliscono sul testo corretto'
+        }
+    }
+
+    Context "Get-RunStyleIssues" {
+        BeforeEach {
+            $script:RunRoot = Join-Path $UnitRoot "run-$(New-Guid)"
+            New-Item -ItemType Directory -Force -Path "$RunRoot/docs/architecture" | Out-Null
+            [IO.File]::WriteAllText("$RunRoot/docs/architecture/02-vincoli.md", $Section)
+            Push-Location $RunRoot
+            $previousDirectory = [Environment]::CurrentDirectory
+            [Environment]::CurrentDirectory = $RunRoot
+            $section = Get-Item 'docs/architecture/02-vincoli.md'
+            Mock Read-JudgeSetup { @{ Guide = ''; Rules = @(); Reference = '' } }
+            Mock Get-SectionFiles { if ($Directory -eq $docsDirectory) { $section } }
+            Mock Get-RunScope { @{} }
+            Mock New-DocumentProfile { @{ Rules = @('Niente sigle'); RulesKey = 'regole'; Reference = '' } }
+            Mock Update-SideStore { $null }
+            Mock Read-SharedJudgementStore { @{} }
+            Mock Read-JudgementStores { @(@{ Entries = @{} }) }
+            Mock Save-RunCheckout { }
+            Mock Get-FileScope { @{ All = $true } }
+            Mock Find-SharedJudgement { $null }
+            Mock Find-CachedJudgement { $null }
+            Mock Invoke-RunFileReview { @{ input = 'prima'; output = 'dopo'; findings = @() } }
+            Mock Save-RunProgress { }
+            Mock Get-CheckoutJudgements { $Current }
+            Mock Write-JudgementCache { }
+            Mock Write-RunFindings { }
+        }
+
+        AfterEach {
+            [Environment]::CurrentDirectory = $previousDirectory
+            Pop-Location
+        }
+
+        It "un file giudicato dal modello si registra sempre, senza un giudizio incompleto lasciato fuori dalla cache" {
+            @(Get-RunStyleIssues).Count | Should -Be 0
+            Should -Invoke Invoke-RunFileReview -Times 1 -Exactly
+            Should -Invoke Save-RunProgress -Times 1 -Exactly -ParameterFilter { $RelativePath -eq 'docs/architecture/02-vincoli.md' -and $Entry.output -eq 'dopo' }
+            Should -Invoke Write-JudgementCache -Times 1 -Exactly -ParameterFilter { $Entries.ContainsKey('docs/architecture/02-vincoli.md') -and -not $Entries['docs/architecture/02-vincoli.md'].ContainsKey('complete') }
         }
     }
 
