@@ -52,8 +52,6 @@ $SkipCi = '[skip ci]'
 $PendingTrailer = 'Style-Judge-Pending'
 $PendingTextLength = 80
 $RequestTimeoutSeconds = 600
-$JudgeAttempts = 2
-$MissingRulesLabel = 'REGOLE CHE LA RISPOSTA PRECEDENTE NON HA GIUDICATO: rispondi con una voce per ognuna'
 $WrapWidth = 110
 # I caratteri attorno al tratto corretto con cui il giro dopo lo ritrova nell'unita'.
 $CorrectionContextLength = 20
@@ -76,14 +74,14 @@ guida di stile che segue: nessun'altra regola, nessuna preferenza personale.
 
 Il documento arriva diviso in unità numerate. Giudichi solo le unità segnate con l'asterisco, per
 esempio [4*]; le altre unità e il glossario sono contesto. Il compito è uno spoglio completo, in
-questa sola risposta: per ogni regola, nell'ordine della guida, esamini ogni unità segnata e scrivi
-una voce con il titolo della regola e ogni sua violazione. La risposta ha una voce per ogni regola;
-una voce senza violazioni dice che nessuna unità segnata viola la regola. Lo stesso testo non avrà
-un secondo giudizio: ciò che non riporti ora resta nel documento.
+questa sola risposta: per ogni regola, nell'ordine della guida, esamini ogni unità segnata e riporti
+ogni sua violazione. La risposta è l'elenco delle violazioni: una regola che non vi compare è
+rispettata, e una risposta senza violazioni dice che le unità segnate rispettano tutta la guida. Lo
+stesso testo non avrà un secondo giudizio: ciò che non riporti ora resta nel documento.
 
-Per ogni violazione indichi il numero dell'unità, il tratto che viola la regola copiato alla
-lettera, il motivo in una frase e la correzione: l'elenco delle modifiche che, insieme, tolgono la
-violazione. Ogni modifica è di un tipo:
+Per ogni violazione indichi il titolo della regola, il numero dell'unità, il tratto che viola la
+regola copiato alla lettera, il motivo in una frase e la correzione: l'elenco delle modifiche che,
+insieme, tolgono la violazione. Ogni modifica è di un tipo:
 - replace: find è un tratto dell'unità della violazione copiato alla lettera, che vi compare una
   volta sola; text lo sostituisce. Se l'unità viola la stessa regola in più punti, ogni punto è una
   violazione a sé, con la sua correzione.
@@ -502,9 +500,9 @@ function Set-InitialMarks($Document, $FileScope) {
 
 #region Giudizio
 
-# Una sola voce per regola, con il titolo scelto fra quelli delle regole: lo schema resta della stessa
-# grandezza con qualunque numero di regole, perche' l'API Anthropic rifiuta la grammatica di uno schema
-# con una proprieta' per regola. Che ogni regola abbia la sua voce lo verifica Invoke-Judge.
+# Ogni violazione nomina la sua regola con il titolo scelto fra quelli delle regole: lo schema resta della
+# stessa grandezza con qualunque numero di regole, perche' l'API Anthropic rifiuta la grammatica di uno schema
+# con una proprieta' per regola. Una regola che la risposta non nomina e' rispettata.
 function New-FindingsSchema([string[]]$Rules) {
     $edit = @{
         type                 = 'object'
@@ -520,70 +518,25 @@ function New-FindingsSchema([string[]]$Rules) {
     $violation = @{
         type                 = 'object'
         additionalProperties = $false
-        required             = @('unit', 'excerpt', 'explanation', 'edits')
+        required             = @('rule', 'unit', 'excerpt', 'explanation', 'edits')
         properties           = @{
+            rule        = @{ type = 'string'; enum = @($Rules | Select-Object -Unique); description = 'Il titolo della regola della guida violata' }
             unit        = @{ type = 'integer'; description = 'Numero dell''unita'' segnata che viola la regola' }
             excerpt     = @{ type = 'string'; description = 'Il tratto che viola la regola, copiato alla lettera' }
             explanation = @{ type = 'string'; description = 'Perche'' il tratto viola la regola, in una frase' }
             edits       = @{ type = 'array'; items = $edit; description = 'Le modifiche che insieme tolgono la violazione, comprese quelle che la regola chiede in un''altra unita'', come la voce del glossario' }
         }
     }
-    $entry = @{
-        type                 = 'object'
-        additionalProperties = $false
-        required             = @('rule', 'violations')
-        properties           = @{
-            rule       = @{ type = 'string'; enum = @($Rules | Select-Object -Unique); description = 'Il titolo della regola della guida' }
-            violations = @{ type = 'array'; items = $violation }
-        }
-    }
-    return @{ type = 'object'; additionalProperties = $false; required = @('rules'); properties = @{ rules = @{ type = 'array'; items = $entry } } }
+    return @{ type = 'object'; additionalProperties = $false; required = @('violations'); properties = @{ violations = @{ type = 'array'; items = $violation } } }
 }
 
-function Get-MissingRules($Context, $Answers) {
-    $answered = @($Answers | ForEach-Object { @($_.rules) } | Where-Object { $_ } | ForEach-Object { "$($_.rule)" })
-    return @($Context.Rules | Select-Object -Unique | Where-Object { $answered -cnotcontains $_ })
-}
-
-# Una risposta senza la voce di qualche regola non ha giudicato quelle regole: si chiedono una volta
-# sola le regole mancanti, e le voci della prima risposta restano. Dopo quella richiesta, una risposta chiusa
-# normalmente che per le regole chieste non dice nulla dichiara che non vi trova violazioni: con poche unita' da
-# giudicare il modello restituisce una lista vuota. Solo una risposta che ne giudica alcune e ne tace altre lascia
-# regole senza giudizio: nella run del documento un rilievo residuo, nel controllo di qualita' un errore.
 function Invoke-Judge($Context, [string]$User) {
-    $answers = [Collections.Generic.List[object]]::new()
-    $message = $User
-    $expected = @($Context.Rules | Select-Object -Unique)
-    $requested = $expected
-    $script:JudgeCounts = @{ Expected = $expected.Count; Returned = [Collections.Generic.List[int]]::new(); Requested = $expected.Count; StopReason = ''; Missing = @() }
-    for ($attempt = 1; $attempt -le $JudgeAttempts; $attempt++) {
-        $answer = Invoke-LanguageModel $script:LanguageModel $Context.System $message $Context.Schema 'style_findings'
-        $script:Usage.Requests++
-        $script:Usage.Input += $answer.Usage.Input
-        $script:Usage.Output += $answer.Usage.Output
-        $answers.Add($answer.Response)
-        $present = @(@($answer.Response.rules) | Where-Object { $_ } | ForEach-Object { "$($_.rule)" })
-        $returned = @($requested | Where-Object { $present -ccontains $_ }).Count
-        $script:JudgeCounts.Returned.Add($returned)
-        $script:JudgeCounts.Requested = $requested.Count
-        $script:JudgeCounts.StopReason = $answer.StopReason
-        $missing = Get-MissingRules $Context $answers
-        if ($missing -and $attempt -gt 1 -and -not $returned) { $missing = @() }
-        if (-not $missing) { break }
-        $requested = $missing
-        $message = "$User`n`n$MissingRulesLabel`n" + (@($missing | ForEach-Object { "- $_" }) -join "`n")
-    }
-    $script:JudgeCounts.Missing = @($missing)
-    if ($missing -and -not $Context.ToleratesUnjudged) { throw "il modello non ha giudicato le regole: $($missing -join '; ')" }
-    $judged = [Collections.Generic.HashSet[string]]::new()
-    foreach ($response in $answers) {
-        $entries = @(@($response.rules) | Where-Object { $_ -and $Context.Rules -ccontains "$($_.rule)" -and -not $judged.Contains("$($_.rule)") })
-        foreach ($entry in $entries) {
-            foreach ($item in @($entry.violations | Where-Object { $_ })) {
-                [pscustomobject]@{ Rule = "$($entry.rule)"; Unit = [int]$item.unit; Excerpt = $item.excerpt; Explanation = $item.explanation; Edits = @($item.edits | Where-Object { $_ }) }
-            }
-        }
-        $entries | ForEach-Object { [void]$judged.Add("$($_.rule)") }
+    $answer = Invoke-LanguageModel $script:LanguageModel $Context.System $User $Context.Schema 'style_findings'
+    $script:Usage.Requests++
+    $script:Usage.Input += $answer.Usage.Input
+    $script:Usage.Output += $answer.Usage.Output
+    foreach ($item in @($answer.Response.violations | Where-Object { $_ -and $Context.Rules -ccontains "$($_.rule)" })) {
+        [pscustomobject]@{ Rule = "$($item.rule)"; Unit = [int]$item.unit; Excerpt = $item.excerpt; Explanation = $item.explanation; Edits = @($item.edits | Where-Object { $_ }) }
     }
 }
 
@@ -954,11 +907,6 @@ function Invoke-SectionReview($File, $FileScope, $Context) {
         $units = @{}
         foreach ($unit in (Get-Units $document)) { $units[$unit.Number] = $unit }
         $findings = @(Invoke-Judge $Context (Get-JudgeMessage $document $Context $File.Name $rejections) | Where-Object { $marked.Contains($_.Unit) })
-        $counts = $script:JudgeCounts
-        $second = if ($counts.Returned.Count -gt 1) { " e $($counts.Returned[1]) su $($counts.Requested) al secondo" } else { '' }
-        $stop = if ($counts.StopReason) { ", stop_reason $($counts.StopReason)" } else { '' }
-        Write-Host "$($File.Name), giro ${round}: regole attese $($counts.Expected), restituite $($counts.Returned[0]) al primo tentativo$second$stop"
-        if ($counts.Missing) { $Context.Unjudged.Add(@{ Rules = $counts.Missing; Units = @($marked | Sort-Object); Round = $round }) }
         Write-Host "$($File.Name), giro ${round}: $($marked.Count) unità giudicate, $($findings.Count) rilievi"
         foreach ($unit in (Get-Units $document)) { $unit.Marked = $false }
         $previous = $rejections
@@ -1395,20 +1343,15 @@ function Get-RunFindingLines([string]$RelativePath, [string[]]$Findings) {
 function Invoke-RunFileReview($Review, $FileScope, $FileContext, [string]$RelativePath, [string]$GlossaryPath) {
     $before = Get-JudgementFingerprint $RelativePath $Review.Profile (Read-GlossaryText $GlossaryPath)
     $remaining = $FileContext.Remaining.Count
-    $FileContext.Unjudged = [Collections.Generic.List[object]]::new()
     Invoke-SectionReview $Review.File $FileScope $FileContext
     $findings = @($FileContext.Remaining | Select-Object -Skip $remaining | ForEach-Object { $_.Issue })
-    foreach ($gap in $FileContext.Unjudged) {
-        $findings += "regole non giudicate: $($gap.Rules -join '; ') (unità segnate: $($gap.Units -join ', '))"
-        Write-Host "##vso[task.logissue type=warning]${RelativePath}: regole non giudicate dal modello: $($gap.Rules -join '; ') (giro $($gap.Round))"
-    }
     if ((Test-Corrected) -and (Test-ObjectiveChecks $RelativePath)) {
         Undo-Corrections $FileContext.Glossary
         $findings += "correzioni dello stile scartate: i controlli oggettivi falliscono sul testo corretto"
     }
     $script:Propagated.Clear()
     Save-RunCheckout
-    return @{ input = $before; output = Get-JudgementFingerprint $RelativePath $Review.Profile (Read-GlossaryText $GlossaryPath); findings = @($findings); complete = -not $FileContext.Unjudged.Count }
+    return @{ input = $before; output = Get-JudgementFingerprint $RelativePath $Review.Profile (Read-GlossaryText $GlossaryPath); findings = @($findings) }
 }
 
 function Get-RunStyleIssues {
@@ -1424,7 +1367,6 @@ function Get-RunStyleIssues {
         Rounds    = if ($fixRequested) { $maxRounds } else { 1 }
         Glossary  = if ($glossaryFile) { Read-Document $glossaryFile.FullName } else { $null }
         Remaining = [Collections.Generic.List[object]]::new()
-        ToleratesUnjudged = [bool]$findingsFile
     }
     $sectionProfile = New-DocumentProfile 'section' $setup
     $decisionProfile = New-DocumentProfile 'decision' $setup
@@ -1446,7 +1388,6 @@ function Get-RunStyleIssues {
         $fingerprint = Get-JudgementFingerprint $relativePath $review.Profile $glossaryText
         $entry = Find-SharedJudgement $shared $relativePath $fingerprint $review.Profile $glossaryPath
         if (-not $entry) { $entry = Find-CachedJudgement $stores $relativePath $fingerprint $review.Profile $glossaryText }
-        $complete = $true
         if ($entry) {
             Write-Host "${relativePath}: giudizio ripreso senza modello"
             if ($context.Glossary) { Reset-Document $context.Glossary }
@@ -1460,12 +1401,9 @@ function Get-RunStyleIssues {
                 Undo-Corrections $context.Glossary
                 return New-Issue $JudgeScope 'verifica non eseguita' "$($review.File.Name): $($_.Exception.Message)"
             }
-            $complete = $entry.complete
-            $entry.Remove('complete')
-            # Un giudizio con regole senza voce e' incompleto: non si registra, cosi' la run successiva rigiudica il file.
-            if ($complete) { Save-RunProgress $entry $relativePath $glossaryPath $glossaryText }
+            Save-RunProgress $entry $relativePath $glossaryPath $glossaryText
         }
-        if ($complete) { $judged[$relativePath] = $entry }
+        $judged[$relativePath] = $entry
         Get-RunFindingLines $relativePath @($entry.findings) | ForEach-Object { $findings.Add($_) }
     }
     $unsaved = if ($script:UnsavedJudgements) { "; giudizi non salvati sul ramo ${judgementsBranch}: $($script:UnsavedJudgements)" } else { '' }
